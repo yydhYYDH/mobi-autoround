@@ -11,20 +11,43 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import ctypes
+import functools
 import gc
 import os
 import re
+import shutil
+import sys
+import tempfile
+from contextlib import ContextDecorator, contextmanager
 from functools import lru_cache
 from itertools import combinations
 from threading import Lock
-from typing import Callable, Union
+from typing import Any, Callable, Optional, Union
 
 import cpuinfo
 import psutil
 import torch
+from accelerate import dispatch_model, infer_auto_device_map
+from accelerate.utils import get_balanced_memory, get_max_memory
 
 from auto_round.logger import logger
+from auto_round.utils.device_manager import (
+    clear_memory,
+    detect_device_count,
+    get_ar_device,
+    get_available_device_types,
+    get_current_device_manager,
+    get_device_memory,
+    get_major_device,
+)
 from auto_round.utils.model import check_to_quantized, get_block_names, get_layer_features, get_module
+
+DEVICE_ENVIRON_VARIABLE_MAPPING = {
+    "cuda": "CUDA_VISIBLE_DEVICES",
+    "xpu": "ZE_AFFINITY_MASK",
+    "hpu": "HABANA_VISIBLE_MODULES",
+}
 
 # Note on HPU usage:
 # There are two modes available for enabling auto-round on HPU:
@@ -48,21 +71,6 @@ def is_package_available(package_name: str) -> bool:
     return package_spec is not None
 
 
-def is_autoround_exllamav2_available():
-    """Checks if the AutoRound ExLlamaV2 kernels are available.
-
-    Returns:
-        bool:
-            True if the AutoRound ExLlamaV2 kernels are available, False otherwise.
-    """
-    res = True
-    try:
-        from autoround_exllamav2_kernels import gemm_half_q_half, make_q_matrix
-    except ImportError as e:
-        res = False
-    return res
-
-
 def is_hpu_lazy_mode():
     return os.getenv("PT_HPU_LAZY_MODE") != "0"
 
@@ -73,24 +81,46 @@ def _use_hpu_compile_mode():
     return TORCH_VERSION_AT_LEAST_2_4 and not is_hpu_lazy_mode()
 
 
-def compile_func_on_hpu(func):
-    if _use_hpu_compile_mode():
-        return torch.compile(func, backend="hpu_backend")
-    return func
+def _bump_dynamo_cache_limit(min_size: Optional[int] = None):
+    """Raise torch._dynamo cache/recompile limits.
 
+    The same quant function (e.g. ``quant_tensor_sym``) is reused across
+    every linear layer in a transformer block (q/k/v/o_proj, gate/up/
+    down_proj, ...), each with a different weight shape. Because dynamo's
+    compile cache is keyed by the function's code object (shared across
+    all WrapperLinear instances), per-layer static recompiles quickly
+    exceed the default ``recompile_limit`` (8) and trigger a fallback to
+    eager with a noisy warning. We keep static-shape compilation (best
+    perf) and just allow more cache entries.
 
-def compile_func_on_cuda_or_cpu(func):
-    return torch.compile(func)
+    The threshold can be overridden via the ``AR_DYNAMO_CACHE_SIZE_LIMIT``
+    environment variable (default: 16).
+    """
+    try:
+        if min_size is None:
+            from auto_round import envs
+
+            min_size = envs.AR_DYNAMO_CACHE_SIZE_LIMIT
+        from torch._dynamo import config as _dynamo_config
+
+        for attr in ("cache_size_limit", "accumulated_cache_size_limit", "recompile_limit"):
+            if hasattr(_dynamo_config, attr) and getattr(_dynamo_config, attr) < min_size:
+                setattr(_dynamo_config, attr, min_size)
+    except Exception:  # pragma: no cover - best effort
+        pass
 
 
 def compile_func(
     fun: Union[torch.nn.Module, Callable], device: Union[str, torch.device, int]
 ) -> Union[torch.nn.Module, Callable]:
-    """Compile function on the specified device."""
-    if "hpu" in str(device):
-        return compile_func_on_hpu(fun)  ## use auto by default
-    else:
-        return compile_func_on_cuda_or_cpu(fun)
+    """Compile a function on the specified device.
+
+    The shared dynamo cache-limit bump lives in :func:`_bump_dynamo_cache_limit`;
+    the per-device ``torch.compile`` customization (whether to compile and which
+    backend to use) is delegated to the corresponding :class:`Device`, keeping
+    this entry point device-agnostic.
+    """
+    return get_ar_device(device).compile_func(fun)
 
 
 def is_numba_available():  # pragma: no cover
@@ -170,6 +200,82 @@ def is_hpex_available():
     return _hpex_available
 
 
+_xpu_sdpa_patched = False
+
+
+# TODO: This is a workaround for the XPU SDPA memory blow-up issue.
+# We should remove this patch after the issue is fixed in XPU side.
+# https://github.com/intel/auto-round/issues/990
+def patch_xpu_sdpa_drop_causal_mask():
+    """Workaround for XPU peak-VRAM blow-up in SDPA.
+
+    On Intel XPU, ``torch.nn.functional.scaled_dot_product_attention`` falls back
+    to the MATH backend whenever ``attn_mask`` is non-None (FLASH on XPU does
+    not support explicit attn_mask, EFFICIENT/CUDNN are not implemented).
+    The MATH backend materializes the full ``(B, H, S, S)`` probability matrix
+    in both forward and backward, costing several GB at typical
+    ``batch_size=8, seqlen=2048``.
+
+    HuggingFace transformers happily passes a *pure causal* 4D mask, even
+    though the same effect is achievable via ``is_causal=True`` (which the
+    FLASH backend supports and which uses ~12x less memory).
+
+    This monkey-patch detects a pure causal mask, drops it, and forwards
+    ``is_causal=True`` instead -- only on XPU and only when no real mask info
+    would be lost. CPU/CUDA/HPU paths are left untouched.
+
+    Idempotent. Safe to call multiple times.
+    """
+    global _xpu_sdpa_patched
+    if _xpu_sdpa_patched:
+        return
+    if not (hasattr(torch, "xpu") and torch.xpu.is_available()):
+        return
+    torch.use_deterministic_algorithms(False)
+
+    _orig_sdpa = torch.nn.functional.scaled_dot_product_attention
+
+    def _is_pure_causal_mask(mask: torch.Tensor, s: int) -> bool:
+        # Cheap shape check first
+        if mask.shape[-1] != s or mask.shape[-2] != s:
+            return False
+        if mask.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+            return False
+        # Pick the first (B,H) slice; HF mask is broadcast across batch/heads.
+        m2d = mask.reshape(-1, s, s)[0]
+        tri_up = torch.triu(torch.ones(s, s, dtype=torch.bool, device=mask.device), 1)
+        return bool(torch.isinf(m2d[tri_up]).all().item()) and bool((m2d[~tri_up] == 0).all().item())
+
+    def _patched_sdpa(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, **kwargs):
+        if (
+            query.device.type == "xpu"
+            and attn_mask is not None
+            and not is_causal
+            and query.shape[-2] == key.shape[-2]  # square QK length (no kv-cache)
+            and _is_pure_causal_mask(attn_mask, query.shape[-2])
+        ):
+            attn_mask = None
+            is_causal = True
+        return _orig_sdpa(
+            query,
+            key,
+            value,
+            attn_mask=attn_mask,
+            dropout_p=dropout_p,
+            is_causal=is_causal,
+            scale=scale,
+            **kwargs,
+        )
+
+    torch.nn.functional.scaled_dot_product_attention = _patched_sdpa
+    _xpu_sdpa_patched = True
+    logger.info("torch.use_deterministic_algorithms(False) is set for XPU.")
+    logger.info(
+        "Patched torch SDPA on XPU to use is_causal=True for pure causal masks "
+        "(avoids ~10x peak-VRAM blow-up from MATH backend)."
+    )
+
+
 def check_is_cpu(device):
     """Check if the device is a CPU.
 
@@ -182,118 +288,24 @@ def check_is_cpu(device):
     return device == torch.device("cpu") or device == "cpu"
 
 
-def detect_device_count():
-    """Detects the number of available computation devices.
+def is_pipeline_parallel_supported(device_type: str) -> bool:
+    """Whether multi-card (naive pipeline) parallel tuning is enabled.
 
-    This function checks if CUDA is available. If it is, it returns the count
-    of available CUDA devices. If not, it attempts to import the Habana
-    device framework to return the count of Habana devices. If the import
-    fails or no devices are found, it returns 0.
-
-    Returns:
-        int: The number of available devices (CUDA or Habana).
+    Split out of ``get_device_and_parallelism`` so the parallelism policy stays a
+    standalone concern instead of living on the device manager.  Currently only
+    CUDA supports multi-card pipeline parallel tuning.
     """
-    if torch.cuda.is_available():
-        return torch.cuda.device_count()
-    elif hasattr(torch, "xpu") and torch.xpu.is_available():
-        return torch.xpu.device_count()
-    else:
-        try:
-            import habana_frameworks.torch.hpu as hthpu  # pylint: disable=E0401
-
-            return hthpu.device_count()
-        except ImportError:
-            return 0
+    return device_type == "cuda"
 
 
-def detect_device(device: Union[None, str, int, torch.device] = None) -> str:
-    """Detects the appropriate computation device.
-
-    This function determines the device to use for computations. It can take
-    a specific device index or default to 'auto'. The function checks for
-    available devices in the following order: CUDA, Habana, and finally CPU.
-
-    Args:
-        device (str, int, or torch.device, optional): The desired device.
-            If 'auto' or None, the function will determine the best device
-            automatically.
-
-    Returns:
-        str: The device to use for computations, formatted as a string.
-    """
-
-    def is_valid_digit(s):
-        try:
-            num = int(s)
-            return 0 <= num
-        except:
-            return False
-
-    dev_idx = None
-    if is_valid_digit(device):
-        dev_idx = int(device)
-        device = "auto"
-    if isinstance(device, str) and "," in device:  # device is "0,1,2"
-        device_list = [int(dev) for dev in device.split(",") if dev.isdigit()]
-        dev_idx = device_list[0] if device_list else None
-        device = "auto"
-    if device is None or device == "auto":
-        if torch.cuda.is_available():
-            device = torch.device("cuda")
-            # logger.info("Using GPU device")
-        elif is_hpex_available():  # pragma: no cover
-            device = torch.device("hpu")
-            # logger.info("Using HPU device")
-        elif torch.xpu.is_available():  # pragma: no cover
-            device = torch.device("xpu")
-        # Use CPU as a fallback
-        else:
-            device = torch.device("cpu")
-            # logger.info("Using CPU device")
-        if dev_idx is not None and str(device) != "cpu":
-            device = str(device) + f":{dev_idx}"
-        return str(device)
-    elif isinstance(device, torch.device):
-        device = str(device)
-    elif isinstance(device, str):  ## for cuda:0
-        if device == "tp":  # pragma: no cover
-            # should not specify card, e.g., cuda:0
-            if torch.cuda.is_available():
-                device = "cuda"
-            elif is_hpex_available():
-                device = "hpu"
-            else:
-                device = "cpu"
-        else:
-            device = device
-    return device
-
-
-def get_device_and_parallelism(device: Union[str, torch.device, int]) -> tuple[str, bool]:
-    if isinstance(device, str):
-        devices = device.replace(" ", "").split(",")
-    elif isinstance(device, int):
-        devices = [str(device)]
-    else:
-        devices = [device]
-    if all(s.isdigit() for s in devices) and len(devices) > 1 and torch.cuda.is_available():
-        device = "cuda"
-        parallelism = True
-    elif all(s.isdigit() for s in devices) and len(devices) > 1 and torch.xpu.is_available():
-        device = "xpu"
-        parallelism = False
-    # pragma: no cover
+def set_cuda_visible_devices(device: str):
+    if device == "cuda":
+        devices = ["0"]
     elif device == "auto":
-        device = detect_device(device)
-        parallelism = True
+        return
     else:
-        device = detect_device(device)
-        parallelism = False
-    return device, parallelism
-
-
-def set_cuda_visible_devices(device):
-    devices = device.replace(" ", "").split(",")
+        devices = device.replace(" ", "").split(",")
+    devices = [device.split(":")[-1] for device in devices]
     if all(s.isdigit() for s in devices):
         if "CUDA_VISIBLE_DEVICES" in os.environ:
             current_visible_devices = os.environ["CUDA_VISIBLE_DEVICES"]
@@ -313,62 +325,93 @@ def set_cuda_visible_devices(device):
             os.environ["CUDA_VISIBLE_DEVICES"] = device
 
 
-def set_fake_cuda_device_capability(func=None):
-    if func is not None:
-        torch.cuda.get_device_capability = func
-        return func
+class override_cuda_device_capability(ContextDecorator):
+    """Context manager/decorator to temporarily override CUDA capability checks."""
 
-    def fake_cuda():
-        return 100, 1
+    def __init__(self, major: int = 100, minor: int = 1) -> None:
+        self.major = major
+        self.minor = minor
+        self._orig_func = None
 
-    orig_func = torch.cuda.get_device_capability
-    torch.cuda.get_device_capability = fake_cuda
-    return orig_func
+    def __enter__(self):
+        self._orig_func = torch.cuda.get_device_capability
 
+        def _override_capability(*_args, **_kwargs):
+            return self.major, self.minor
 
-def get_packing_device(device: str | torch.device | None = "auto") -> torch.device:
-    """
-    Selects the packing device.
-    - "auto": choose best available (CUDA > XPU > CPU).
-    - str: parsed by torch.device (e.g., "cuda:2", "cpu").
-    - torch.device: returned as-is.
-    - None: treated as "auto".
+        torch.cuda.get_device_capability = _override_capability
+        return self
 
-    Args:
-        device: Target device spec ("auto", "cuda:0", "xpu:0", "cpu", or torch.device).
-
-    Returns:
-        torch.device: The resolved device.
-    """
-    if device is None or (isinstance(device, str) and device.lower() == "auto"):
-        if torch.cuda.is_available():
-            return torch.device("cuda:0")
-        if hasattr(torch, "xpu") and torch.xpu.is_available():
-            return torch.device("xpu:0")
-        return torch.device("cpu")
-
-    if isinstance(device, torch.device):
-        return device
-
-    if isinstance(device, str):
-        try:
-            return torch.device(device)
-        except Exception as e:
-            raise ValueError(f"Invalid device string: {device}") from e
-
-    raise TypeError(f"Unsupported device type: {type(device)} ({device})")
-
-
-def is_auto_device_mapping(device_map: str | int | dict | None):
-    if device_map is None or isinstance(device_map, int):
+    def __exit__(self, exc_type, exc, exc_tb):
+        if self._orig_func is not None:
+            torch.cuda.get_device_capability = self._orig_func
+            self._orig_func = None
         return False
-    elif device_map == "auto":
-        return True
-    elif isinstance(device_map, str) and "," in device_map:
-        return True
-    elif isinstance(device_map, dict):
+
+
+class fake_cuda_for_hpu(ContextDecorator):
+    """Context manager/decorator to fake CUDA availability for HPU devices."""
+
+    def __init__(self):
+        self._orig_is_available = None
+
+    def __enter__(self):
+        if is_hpex_available():
+            self._orig_is_available = torch.cuda.is_available
+            torch.cuda.is_available = lambda: True
+        return self
+
+    def __exit__(self, exc_type, exc, exc_tb):
+        if is_hpex_available() and hasattr(self, "_orig_is_available"):
+            torch.cuda.is_available = self._orig_is_available
+            del self._orig_is_available
         return False
-    else:
+
+
+class fake_triton_for_hpu(ContextDecorator):
+    """Context manager/decorator to fake triton availability for HPU devices."""
+
+    def __init__(self):
+        self._orig_triton = None
+        self._orig_triton_language = None
+        self._had_triton = False
+        self._had_triton_language = False
+
+    def __enter__(self):
+        if is_hpex_available():
+            # Save original state
+            self._had_triton = "triton" in sys.modules
+            self._had_triton_language = "triton.language" in sys.modules
+
+            if self._had_triton:
+                self._orig_triton = sys.modules["triton"]
+            if self._had_triton_language:
+                self._orig_triton_language = sys.modules["triton.language"]
+
+            # Create and inject fake triton module
+            class FakeTriton:
+
+                def __getattr__(self, name):
+                    return None
+
+            fake_triton = FakeTriton()
+            fake_triton.jit = lambda func: func  # Make triton.jit a no-op decorator
+            sys.modules["triton"] = fake_triton
+            sys.modules["triton.language"] = FakeTriton()
+        return self
+
+    def __exit__(self, exc_type, exc, exc_tb):
+        if is_hpex_available():
+            # Restore original state
+            if self._had_triton and self._orig_triton is not None:
+                sys.modules["triton"] = self._orig_triton
+            elif not self._had_triton and "triton" in sys.modules:
+                del sys.modules["triton"]
+
+            if self._had_triton_language and self._orig_triton_language is not None:
+                sys.modules["triton.language"] = self._orig_triton_language
+            elif not self._had_triton_language and "triton.language" in sys.modules:
+                del sys.modules["triton.language"]
         return False
 
 
@@ -408,71 +451,57 @@ def bytes_to_gigabytes(bytes) -> int:
     return bytes / 1024 / 1024 / 1024
 
 
-def _clear_memory_for_cpu_and_cuda(
-    tensor: torch.Tensor | list[torch.Tensor] | None = None,
-    device_list: tuple | list | str | torch.device | None = None,
-):
-    # ------------------------
-    # Clear CPU-side references
-    # ------------------------
-    if isinstance(tensor, list):
-        for i in range(len(tensor)):
-            tensor[i] = None
-    tensor = None
-    gc.collect()
-
-    # ------------------------
-    # Normalize device_list
-    # ------------------------
-    if isinstance(device_list, (str, torch.device)):
-        device_list = [device_list]
-
-    # -----------------------------------
-    # CUDA-specific clearing
-    # -----------------------------------
-    if torch.cuda.is_available():
-        # No device_list → clear all GPUs
-        if not device_list:
-            # Fix https://github.com/intel/auto-round/issues/1004
-            torch.cuda.synchronize()
-            torch.cuda.empty_cache()
-        else:
-            # Parse valid CUDA device IDs
-            devices = []
-            for dev in device_list:
-                dev = str(dev)
-                if not dev.startswith("cuda"):
-                    continue
-                # cuda / cuda:0 / cuda:1
-                if ":" in dev:
-                    devid = int(dev.split(":")[-1])
-                else:
-                    devid = 0
-                devices.append(devid)
-
-            for d in devices:
-                torch.cuda.synchronize(d)
-
-            torch.cuda.empty_cache()
-
-    # -----------------------------------
-    # XPU-specific clearing
-    # -----------------------------------
-    if hasattr(torch, "xpu") and torch.xpu.is_available():
-        torch.xpu.synchronize()
-        torch.xpu.empty_cache()
+_malloc_trim_counter = 0
 
 
-@torch._dynamo.disable()
-def clear_memory(tensor: torch.Tensor | None | list[torch.Tensor] = None, device_list: list | tuple | None = None):
-    from auto_round.utils.device import is_hpex_available
+def _force_trim_malloc() -> None:
+    """Unconditionally release glibc heap pages back to the OS on Linux.
 
-    memory_monitor.update(device_list=device_list)
-    if is_hpex_available():
-        # hpu does not have empty_cache
+    Unlike :func:`_maybe_trim_malloc`, this ignores the call-count throttle and
+    always invokes ``malloc_trim(0)``.  Use at critical lifecycle boundaries
+    (end of model loading, end of post_init, start of quantize loop) where a
+    one-time trim has a meaningful impact on peak RSS.
+    """
+    if os.name != "posix":
         return
-    else:
-        _clear_memory_for_cpu_and_cuda(tensor, device_list)
+    if os.environ.get("AR_ENABLE_MALLOC_TRIM", "1") != "1":
+        return
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        libc.malloc_trim(0)
+    except Exception:
+        pass
+
+
+def _maybe_trim_malloc() -> None:
+    """Optionally release glibc heap pages back to OS on Linux.
+
+    Controlled by environment variables:
+    - AR_ENABLE_MALLOC_TRIM: default "1" (enabled)
+    - AR_MALLOC_TRIM_EVERY: default "10" (trigger every N clear_memory calls)
+    """
+    global _malloc_trim_counter
+
+    if os.name != "posix":
+        return
+    if os.environ.get("AR_ENABLE_MALLOC_TRIM", "1") != "1":
+        return
+
+    try:
+        every = int(os.environ.get("AR_MALLOC_TRIM_EVERY", "10"))
+    except ValueError:
+        every = 10
+    every = max(1, every)
+
+    _malloc_trim_counter += 1
+    if _malloc_trim_counter % every != 0:
+        return
+
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        libc.malloc_trim(0)
+    except Exception:
+        pass
 
 
 def clear_memory_if_reached_threshold(threshold=0.85, device_list=None):
@@ -485,19 +514,17 @@ def clear_memory_if_reached_threshold(threshold=0.85, device_list=None):
     Returns:
         bool: True if memory was cleared, False otherwise.
     """
-    # Detect CUDA/XPU devices
-    if torch.cuda.is_available():
-        name, device_api = "cuda", torch.cuda
-    elif hasattr(torch, "xpu") and torch.xpu.is_available():
-        name, device_api = "xpu", torch.xpu
-    else:
+    # Detect the active device (CUDA/XPU/HPU/...)
+    dev_mgr = get_current_device_manager()
+    if not dev_mgr.is_available() or dev_mgr.type == "cpu":
         return False
+    name = dev_mgr.type
 
-    num_devices = device_api.device_count()
+    num_devices = dev_mgr.device_count()
     for i in range(num_devices):
         try:
-            total_memory = device_api.get_device_properties(i).total_memory
-            reserved_memory = device_api.memory_reserved(i)
+            total_memory = dev_mgr.total_memory(i)
+            reserved_memory = dev_mgr.memory_reserved(i)
             memory_usage_ratio = reserved_memory / total_memory
 
             if memory_usage_ratio >= threshold:
@@ -532,16 +559,12 @@ def check_memory_availability(device, inputs, weight, org_seqlen, org_bs):
                 and modified batch size (int).
     """
     weight_memory = weight.numel() * weight.element_size()
-    if "cuda" in device:
-        current_gpu_index = torch.cuda.current_device()
-        total_memory = torch.cuda.get_device_properties(current_gpu_index).total_memory
-        used_memory = torch.cuda.memory_allocated(current_gpu_index)
-        free_space = total_memory - used_memory
-    elif "hpu" in device:  # pragma: no cover
-        current_hpu_index = torch.hpu.current_device()
-        free_space = torch.hpu.memory_reserved(current_hpu_index)
-    else:
+    device_type = str(device).split(":")[0]
+    if device_type in ("cpu", "") or not get_ar_device(device_type).is_available():
         return True, org_seqlen, org_bs
+    dev_mgr = get_ar_device(device_type)
+    current_index = dev_mgr.current_device()
+    free_space, _ = dev_mgr.mem_get_info(current_index)
 
     free_space = free_space - weight_memory * 10  # for min_max_scale & grad usage
     seqlen = org_seqlen
@@ -558,93 +581,6 @@ def check_memory_availability(device, inputs, weight, org_seqlen, org_bs):
         bs = 1
 
     return False, seqlen, bs
-
-
-def out_of_vram(error_msg):
-    error_msg = str(error_msg)
-    # CUDA
-    if "CUDA out of memory" in error_msg:
-        return True
-    # gaudi
-    if "MODULE:PT_DEVMEM" in error_msg:
-        return True
-    # XPU
-    if "UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY" in error_msg:
-        return True
-    # ROCM
-    if "HIP out of memory. Tried to allocate" in error_msg:
-        return True
-    return False
-
-
-def get_max_vram(ratio: float = 0.9) -> dict:
-    max_memory = {}
-    if torch.cuda.is_available():  # NVIDIA CUDA
-        num_devices = torch.cuda.device_count()
-        for i in range(num_devices):
-            total_mem = torch.cuda.get_device_properties(i).total_memory
-            max_mem_gb = int(total_mem / 1024**3 * ratio)
-            max_memory[i] = f"{max_mem_gb}GiB"
-    elif torch.xpu.is_available():  # TODO need verification
-        num_devices = torch.xpu.device_count()
-        for i in range(num_devices):
-            total_mem = torch.xpu.get_device_properties(i).total_memory
-            max_mem_gb = int(total_mem / 1024**3 * ratio)
-            max_memory[i] = f"{max_mem_gb}GiB"
-
-    else:
-        raise RuntimeError("No CUDA or XPU devices found.")
-    return max_memory
-
-
-def get_device_memory(i: int = 0) -> int:
-    """
-    Gets the available memory on the specified device.
-
-    Args:
-        i (int, optional): Device index. Defaults to 0.
-
-    Returns:
-        int: Available memory in gigabytes.
-    """
-    if torch.cuda.is_available():
-        total_memory = bytes_to_gigabytes(torch.cuda.get_device_properties(i).total_memory)
-    elif torch.xpu.is_available():
-        total_memory = bytes_to_gigabytes(torch.xpu.get_device_properties(i).total_memory)
-    else:
-        raise RuntimeError("No supported device found (CUDA or XPU).")
-    return total_memory
-
-
-def get_major_device(device_map: Union[None, str, torch.device, int, dict]) -> str:
-    if device_map is None or isinstance(device_map, (str, torch.device, int)):
-        device = detect_device(device_map)
-        return device
-
-    if isinstance(device_map, dict) and device_map:
-        tmp_devices = []
-        for val in device_map.values():
-            if isinstance(val, (str, torch.device, int)):  # could optimize
-                tmp_device = detect_device(val)
-                tmp_device = tmp_device.split(":")[0]
-                tmp_devices.append(tmp_device)
-        tmp_devices = list(set(tmp_devices))
-        device = None
-        for tmp_device in tmp_devices:
-            if tmp_device != "cpu":
-                device = tmp_device
-                break
-        if device is None:
-            device = tmp_devices[0]
-        if len(tmp_devices) > 1:
-            logger.warning_once(
-                f"there are multiple device types in the device_map, "
-                f"please make sure they are correct,use the first none-cpu device {device} as the core device "
-            )
-
-        return device
-    logger.warning_once(f"device_map should be [str, torch.device, int, dict], but got {type(device_map)}")
-    return "cpu"
 
 
 def set_tuning_device_for_layer(model, name: str, device: str) -> None:
@@ -686,7 +622,7 @@ def set_non_auto_device_map(
     for key, device in device_map.items():
         if isinstance(device, str) and device.isdigit():
             device = int(device)
-        device = detect_device(device)
+        device = get_major_device(device)
         if key in names:
             module = get_module(model, key)
             module.tuning_device = device
@@ -832,10 +768,10 @@ def get_moe_memory_ratio(block: torch.nn.Module) -> float:
         - Mixtral (2/8 experts): returns 0.25
         - Qwen2MoE (4/60 experts): returns ~0.067
     """
-    from auto_round.utils.model import is_moe
+    from auto_round.utils.model import is_moe_layer
 
     for name, module in block.named_modules():
-        if not is_moe(module):
+        if not is_moe_layer(module):
             continue
 
         config = getattr(block, "config", None)
@@ -898,7 +834,7 @@ def estimate_tuning_block_mem(
             - additional_memory (float): Additional memory overhead (in GB) for operations like attention.
     """
     # Calculate all block parameters memory and build layer-wise memory dict
-    from auto_round.utils.model import get_layer_features, is_moe
+    from auto_round.utils.model import get_layer_features, is_moe_layer
 
     layer_memory_dict = {}
 
@@ -968,22 +904,13 @@ def estimate_tuning_block_mem(
         # and multiple expert activations. Here we use a conservative estimate.
         moe_additional_memory = additional_memory * 6  # GB
         additional_memory += moe_additional_memory
-    if torch.xpu.is_available():
-        # https://github.com/intel/torch-xpu-ops/issues/2232
-        # TODO: XPU takes more memory than expected. for llama 8B, it's about 12 GB
-        xpu_additional_memory = 12  # GB
-        additional_memory += xpu_additional_memory
-    # logger.warning_once(
-    #     "[Memory Estimation]: If there is an abnormal memory issue, please collect log with "
-    #     + "AR_LOG_LEVEL=debug and raise issue to us."
-    # )
 
     return layer_memory_dict, layer_activation_memory, block_input_output_memory, additional_memory
 
 
 def set_auto_device_map_for_block_with_tuning(
     block: torch.nn.Module,
-    device_map,
+    device_list,
     input_ids: list[torch.Tensor],
     low_gpu_mem_usage: bool = False,
     batch_size: int = 8,
@@ -995,7 +922,7 @@ def set_auto_device_map_for_block_with_tuning(
 
     Args:
         block (torch.nn.Module): The model block whose device map is to be set.
-        device_map (str | int | dict): Specifies the device mapping.
+        device_list (str | int | dict): Specifies the device mapping.
         input_ids (list[torch.Tensor]): List of input tensors used for estimating memory requirements.
         low_gpu_mem_usage (bool, optional): If True, ignoring input/output memory. Defaults to False.
         batch_size (int, optional): Number of samples to consider for memory estimation. Defaults to 8.
@@ -1016,27 +943,19 @@ def set_auto_device_map_for_block_with_tuning(
         This function is intended for internal use in device memory management and tuning.
     """
     card_0_in_high_risk, loss_device = False, output_device
-    if torch.cuda.is_available():
-        num_devices = torch.cuda.device_count()
-        device_name = "cuda"
-    elif torch.xpu.is_available():
-        num_devices = torch.xpu.device_count()
-        device_name = "xpu"
+    dev_mgr = get_current_device_manager()
+    if dev_mgr.is_available() and dev_mgr.type != "cpu":
+        num_devices = dev_mgr.device_count()
+        device_name = dev_mgr.type
     else:
         return card_0_in_high_risk, loss_device
 
-    if not (
-        device_map == "auto" or ((isinstance(device_map, str) and "," in device_map)) or num_devices > 1
-    ):  # Only 1 card is available or non-auto device map
+    if len(device_list) <= 1:  # Only 1 card is available or non-auto device map
         block = block.to(output_device)
         return card_0_in_high_risk, loss_device
 
-    device_list = None
-    if isinstance(device_map, str) and "," in device_map:
-        device_list = [int(dev) for dev in device_map.split(",") if dev.isdigit()]
-
     if device_list:
-        gpu_devices = [f"{device_name}:{i}" for i in device_list]
+        gpu_devices = device_list
         device_0 = gpu_devices[0]
         device_1 = gpu_devices[1]
     else:
@@ -1169,6 +1088,53 @@ def partition_dict_numbers(number_dict, n):
     return result
 
 
+def dispatch_model_block_wise(model: torch.nn.Module, device_map: str, max_mem_ratio=0.9):
+    if hasattr(model, "hf_device_map") and len(model.hf_device_map) > 1:
+        import accelerate
+
+        accelerate.hooks.remove_hook_from_submodules(model)
+    no_split_modules = getattr(model, "_no_split_modules", [])
+    devices = parse_available_devices(device_map)
+    if len(devices) == 1:
+        model.to(devices[0])
+        return model
+
+    max_memory = get_max_memory()
+    new_max_memory = {}
+    if "cpu" not in devices:
+        devices.append("cpu")
+    for device in devices:
+        if ":" in device:
+            device = int(device.split(":")[-1])
+        elif device == "cpu":
+            device = "cpu"
+        elif isinstance(device, str):
+            device = 0
+        else:
+            raise ValueError(f"Unsupported device {device} in device_map: {device_map}")
+        # Use 90% of the reported max memory to leave headroom for activations,
+        # temporary tensors, other processes, and allocator fragmentation, reducing
+        # the chance of runtime OOM while still utilizing most available memory.
+        new_max_memory[device] = max_memory[device] * max_mem_ratio
+    new_max_memory = get_balanced_memory(
+        model,
+        max_memory=new_max_memory,
+        no_split_module_classes=no_split_modules,
+    )
+    if hasattr(model, "tie_weights"):
+        model.tie_weights()
+    device_map = infer_auto_device_map(model, max_memory=new_max_memory, no_split_module_classes=no_split_modules)
+    if len(devices) > 1 and "cpu" in device_map.values():
+        logger.warning(
+            "Some layers are offloaded to cpu, which may severely impact calibration speed."
+            " Please consider using more cards."
+        )
+
+    model = dispatch_model(model, device_map=device_map)
+
+    return model
+
+
 def set_avg_auto_device_map(model: torch.nn.Module, device_map):
     block_name_list = get_block_names(model)
     device_list = parse_available_devices(device_map)
@@ -1245,13 +1211,7 @@ def parse_available_devices(device_map: Union[str, torch.device, int, dict, None
     """
 
     # === Step 1. Detect available device types ===
-    device_types = []
-    if torch.cuda.is_available():
-        device_types.append("cuda")
-    if hasattr(torch, "xpu") and torch.xpu.is_available():
-        device_types.append("xpu")
-    if hasattr(torch, "hpu") and is_hpex_available():
-        device_types.append("hpu")
+    device_types = get_available_device_types()
 
     # Always include CPU as a fallback
     if not device_types:
@@ -1322,6 +1282,13 @@ def parse_available_devices(device_map: Union[str, torch.device, int, dict, None
                 # Numeric → assign to first available device type
                 device_type = device_types[0]
                 parsed.append(f"{device_type}:{p}" if device_type != "cpu" else "cpu")
+            elif p in device_types and ":" not in p:
+                # Bare device type string (e.g., "cuda", "xpu") → normalize to "type:0".
+                # Special-case CPU: keep it as "cpu" without an index.
+                if p.lower() == "cpu":
+                    parsed.append("cpu")
+                else:
+                    parsed.append(f"{p}:0")
             else:
                 parsed.append(p)
         return list(set(parsed))
@@ -1334,6 +1301,17 @@ def parse_available_devices(device_map: Union[str, torch.device, int, dict, None
         return sorted(devices)
 
     raise TypeError(f"Unsupported device_map type: {type(device_map)}")
+
+
+@lru_cache(maxsize=None)
+def is_gaudi2():
+    try:
+        import habana_frameworks.torch.utils.experimental as htexp
+
+        is_hpu_gaudi2 = htexp._get_device_type() == htexp.synDeviceType.synDeviceGaudi2
+        return is_hpu_gaudi2
+    except ImportError:
+        return False
 
 
 class MemoryMonitor:
@@ -1373,22 +1351,27 @@ class MemoryMonitor:
             if not isinstance(device_list, (list, tuple)):
                 device_list = [device_list]
         else:
-            if torch.cuda.is_available():
-                device_list = list(range(torch.cuda.device_count()))
-            elif torch.xpu.is_available():
-                device_list = list(range(torch.xpu.device_count()))
+            dev_mgr = get_current_device_manager()
+            if dev_mgr.is_available() and dev_mgr.type != "cpu":
+                device_list = list(range(dev_mgr.device_count()))
+            else:
+                device_list = [0]
 
+        dev_mgr = get_current_device_manager()
         for device in device_list:
             if str(device) == "cpu":
                 continue
-            if torch.cuda.is_available():
-                current_vram = torch.cuda.memory_reserved(device) / 1024**3  # GB
-                if device == "cuda":
+            if dev_mgr.is_available() and dev_mgr.type != "cpu":
+                if str(device) == dev_mgr.type:
                     device = "0"
-            elif torch.xpu.is_available():
-                current_vram = torch.xpu.memory_reserved(device) / 1024**3  # GB
-                if device == "xpu":
-                    device = "0"
+                try:
+                    index = int(str(device).split(":")[-1])
+                except ValueError:
+                    index = 0
+                try:
+                    current_vram = dev_mgr.memory_reserved(index) / 1024**3  # GB
+                except Exception:
+                    continue  # Skip devices that are not initialized or out of range
             else:
                 return
 
@@ -1406,6 +1389,38 @@ class MemoryMonitor:
         current_ram = process.memory_info().rss / 1024**3  # GB
         self.peak_ram = max(self.peak_ram, current_ram)
 
+    def update_hpu(self, device_list=None):
+        """Update memory usage for HPU devices."""
+        if not self.enabled:
+            return
+        # Track RAM
+        self.update_cpu()
+        # Track HPU VRAM
+        if not is_hpex_available():
+            return
+        hpu = get_ar_device("hpu")
+        if device_list is None:
+            count = hpu.device_count()
+            device_list = list(range(count)) if count > 0 else [0]
+        elif not isinstance(device_list, (list, tuple)):
+            device_list = [device_list]
+        for device in device_list:
+            if str(device) == "cpu":
+                continue
+            try:
+                index = int(str(device).split(":")[-1]) if str(device) != "hpu" else 0
+                current_vram = hpu.memory_allocated(index) / 1024**3  # GB
+            except Exception:
+                continue
+            dev_key = str(device)
+            if dev_key == "hpu":
+                dev_key = "0"
+            dev_key = dev_key.split(":")[-1]
+            if current_vram > 0:
+                if dev_key not in self.peak_vram:
+                    self.peak_vram[dev_key] = 0.0
+                self.peak_vram[dev_key] = max(self.peak_vram[dev_key], current_vram)
+
     def reset(self):
         """Reset all statistics."""
         self.peak_ram = 0.0
@@ -1416,17 +1431,225 @@ class MemoryMonitor:
         summary = f"'peak_ram': {round(self.peak_ram, 2)}GB"
         if len(self.peak_vram) > 0:
             sorted_items = sorted(self.peak_vram.items())
-            items_str = ", ".join([f"'{k}': {round(v, 2)}GB" for k, v in sorted_items])
-            summary += f", 'peak_vram': {{{items_str}}}"
+            if len(self.peak_vram) == 1:
+                key, value = sorted_items[0]
+                summary += f", 'peak_vram': {round(value, 2)}GB"
+            else:
+                items_str = ", ".join([f"'{k}': {round(v, 2)}GB" for k, v in sorted_items])
+                summary += f", 'peak_vram': {{{items_str}}}"
         return summary
 
-    def log_summary(self):
+    def log_summary(self, msg: str = "", level: str = "info"):
         """Log memory usage summary."""
         summary = self.get_summary()
-        logger.info(summary)
+        logger_method = getattr(logger, level.lower(), logger.info)
+        if len(msg):
+            logger_method(f"{msg} {summary}")
+        else:
+            logger_method(f"{summary}")
 
         return summary
 
 
 # Global singleton instance
 memory_monitor = MemoryMonitor()
+
+
+@contextmanager
+def dump_memory_usage_ctx(msg: str = "", log_level: str = "info"):
+    """Context manager to dump memory usage before and after a code block."""
+    memory_monitor.update_cpu()
+    logger_method = getattr(logger, log_level.lower(), logger.info)
+    logger_method(f"[Memory Monitor] Before {msg}: {memory_monitor.get_summary()}")
+    try:
+        yield
+    finally:
+        memory_monitor.update_cpu()
+        logger_method(f"[Memory Monitor] After {msg}: {memory_monitor.get_summary()}")
+
+
+def dump_mem_usage(msg: str = "", log_level: str = "info"):
+    """Decorator to dump memory usage before and after a function call."""
+
+    def decorator(func):
+
+        @functools.wraps(func)
+        def wrapper(*args, **kwargs):
+            memory_monitor.update_cpu()
+            logger_method = getattr(logger, log_level.lower(), logger.info)
+            logger_method(f"[Memory Monitor] Before {msg}: {memory_monitor.get_summary()}")
+            result = func(*args, **kwargs)
+            memory_monitor.update_cpu()
+            logger_method(f"[Memory Monitor] After {msg}: {memory_monitor.get_summary()}")
+            return result
+
+        return wrapper
+
+    return decorator
+
+
+# This function is designed for Auto Scheme and Diffusion Pipeline,
+# which requires dispatching the whole model on all available devices.
+def dispatch_model_by_all_available_devices(
+    model: torch.nn.Module, device_map: Union[str, int, dict, None]
+) -> torch.nn.Module:
+    # Important Notice: This dispatch does not follow dict device_map, just extract all available devices and use them
+    device_type = get_major_device()
+    if device_type in DEVICE_ENVIRON_VARIABLE_MAPPING:
+        existing_env = os.environ.get(DEVICE_ENVIRON_VARIABLE_MAPPING[device_type])
+        if existing_env is None:
+            logger.warning_once(
+                "`get_balanced_memory` is used here, but no environment variable "
+                + "is set to specify device visibility. This may lead to OOM issue even the memory "
+                + "is large enough."
+            )
+
+    # Handle DiffusionPipeline: dispatch only the main sub-model (transformer / unet)
+    # across devices and move the remaining pipeline components to the primary device.
+    is_diffusion_pipeline = False
+    try:
+        from diffusers.pipelines.pipeline_utils import DiffusionPipeline
+
+        if isinstance(model, DiffusionPipeline):
+            is_diffusion_pipeline = True
+    except ImportError:
+        pass
+    if is_diffusion_pipeline:
+        pipe = model
+        _device_map = 0 if device_map is None else device_map
+        devices = parse_available_devices(_device_map)
+        # Identify the main quantisable sub-model
+        main_attr = next(
+            (attr for attr in ("transformer", "unet") if isinstance(getattr(pipe, attr, None), torch.nn.Module)),
+            None,
+        )
+        if main_attr is None or len(devices) == 1:
+            # No identifiable main sub-model, or single target device:
+            # move the entire pipeline to the (first) device.
+            pipe.to(devices[0] if devices else "cuda:0")
+            return pipe
+        # Multi-device path: dispatch the main sub-model across devices,
+        # reserving memory on the primary device for non-target components
+        # (text encoder, VAE, etc.) to avoid OOM.
+        main_model = getattr(pipe, main_attr)
+        primary_device = devices[0]
+        # Place non-main components on the last device
+        comp_device = devices[-1]
+        for attr, component in pipe.components.items():
+            if attr == main_attr:
+                continue
+            if not isinstance(component, torch.nn.Module):
+                continue
+            # Align dtype on CPU first to avoid wasting GPU memory
+            if hasattr(component, "dtype") and component.dtype != main_model.dtype:
+                try:
+                    component.to(dtype=main_model.dtype)
+                except Exception:
+                    pass
+            try:
+                component.to(comp_device)
+            except (NotImplementedError, RuntimeError):
+                pass
+
+        from auto_round.utils.common import normalize_no_split_modules
+
+        no_split_modules = normalize_no_split_modules(getattr(main_model, "_no_split_modules", []))
+
+        # dispatch_model_block_wise queries free memory after non-main
+        # components are already placed, so the budget naturally accounts for
+        # them.  Use the same approach here.
+        dispatched = dispatch_model_block_wise(main_model, device_map)
+        setattr(pipe, main_attr, dispatched)
+
+        # Install manual pre/post hooks to move tensors.
+        unique_devices = set()
+        if hasattr(dispatched, "hf_device_map"):
+            unique_devices = {v for v in dispatched.hf_device_map.values() if v not in ("cpu", "disk")}
+        if len(unique_devices) <= 1:
+            execution_device = primary_device
+            try:
+                execution_device = next(dispatched.parameters()).device
+            except StopIteration:
+                execution_device = torch.device(primary_device)
+
+            if hasattr(dispatched, "_hf_hook") and hasattr(dispatched._hf_hook, "execution_device"):
+                dispatched._hf_hook.execution_device = execution_device
+
+            if not getattr(dispatched, "_autoround_align_inputs_hook_installed", False):
+                _first_param_device = execution_device
+                _pipeline_device = torch.device(comp_device)
+
+                def _align_all_inputs_pre_hook(module, args, kwargs):
+                    try:
+                        target = next(module.parameters()).device
+                    except StopIteration:
+                        target = _first_param_device
+                    new_args = tuple(a.to(target) if isinstance(a, torch.Tensor) else a for a in args)
+                    new_kwargs = {k: v.to(target) if isinstance(v, torch.Tensor) else v for k, v in kwargs.items()}
+                    return new_args, new_kwargs
+
+                def _move_outputs_back_hook(module, input, output):
+                    def _to_device(obj, device):
+                        if isinstance(obj, torch.Tensor):
+                            return obj.to(device) if obj.device != device else obj
+                        if isinstance(obj, (tuple, list)):
+                            converted = [_to_device(o, device) for o in obj]
+                            return type(obj)(converted)
+                        if isinstance(obj, dict):
+                            return {k: _to_device(v, device) for k, v in obj.items()}
+                        return obj
+
+                    return _to_device(output, _pipeline_device)
+
+                dispatched.register_forward_pre_hook(_align_all_inputs_pre_hook, with_kwargs=True)
+                dispatched.register_forward_hook(_move_outputs_back_hook)
+                dispatched._autoround_align_inputs_hook_installed = True
+
+        return pipe
+
+    if device_map is None:
+        device_map = 0
+
+    from auto_round.utils.common import normalize_no_split_modules
+
+    no_split_modules = normalize_no_split_modules(getattr(model, "_no_split_modules", []))
+    if device_map == "auto":
+        max_memory = get_balanced_memory(
+            model,
+            max_memory=None,
+            no_split_module_classes=no_split_modules,
+        )
+        device_map = infer_auto_device_map(model, max_memory=max_memory, no_split_module_classes=no_split_modules)
+        model = dispatch_model(model, device_map=device_map)
+        return model
+
+    devices = parse_available_devices(device_map)
+
+    if len(devices) == 1:
+        model.to(devices[0])
+        return model
+
+    max_memory = get_balanced_memory(
+        model,
+        max_memory=None,
+        no_split_module_classes=no_split_modules,
+    )
+
+    # Filter max_memory with devices
+    #  assume only one GPU model
+    new_max_memory = {}
+    for device in devices:
+        if ":" in device:
+            device = int(device.split(":")[-1])
+        elif device == "cpu":
+            device = "cpu"
+        elif isinstance(device, str):
+            device = 0
+        else:
+            raise ValueError(f"Unsupported device {device} in device_map: {device_map}")
+        new_max_memory[device] = max_memory[device]
+    if hasattr(model, "tie_weights") and callable(model.tie_weights):
+        model.tie_weights()
+    device_map = infer_auto_device_map(model, max_memory=new_max_memory, no_split_module_classes=no_split_modules)
+    model = dispatch_model(model, device_map=device_map)
+    return model

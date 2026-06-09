@@ -12,28 +12,40 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import copy
+import json
 import os
 import random
 import re
 import sys
 from dataclasses import asdict, fields
 from enum import Enum
-from typing import Any, Callable, Dict, List, Tuple, Union
+from typing import TYPE_CHECKING, Callable, Union
 
 import torch
 import transformers
 from torch.amp import autocast
 
 from auto_round.export.export_to_gguf.config import GGML_QUANT_SIZES, GGUF_CONFIG, GGUF_INNER_CONFIG, QK_K, ModelType
+from auto_round.export.export_to_gguf.gguf_dtype import GGUFDTypeSelector, gguf_format_to_ftype
 from auto_round.logger import logger
-from auto_round.schemes import QuantizationScheme, get_gguf_scheme, preset_name_to_scheme
-from auto_round.utils import check_to_quantized, copy_python_files_from_model_cache, is_fp8_linear, is_fp8_model
+from auto_round.utils import (
+    check_to_quantized,
+    compress_layer_names,
+    get_layer_names_in_block,
+    get_module,
+    to_standard_regex,
+)
+from auto_round.utils.device_manager import device_manager
+
+if TYPE_CHECKING:
+    from auto_round.schemes import QuantizationScheme
 
 
 class BackendDataType(str, Enum):
     STANDARD_FP = "fp"
     MX_FP = "mx_fp"
     NV_FP = "nv_fp"
+    MX_INT = "mx_int"
 
 
 def is_standard_fp(backend):
@@ -46,9 +58,24 @@ def is_mx_fp(backend):
     return BackendDataType.MX_FP in backend
 
 
+def is_mx_int(backend):
+    backend = backend.lower()
+    return BackendDataType.MX_INT in backend
+
+
 def is_nv_fp(backend):
     backend = backend.lower()
     return BackendDataType.NV_FP in backend
+
+
+def is_wint_woq(ar):
+    """Returns True for integer weight-only quantization with non-quantized activations (`act_bits >= 16`)."""
+    return "int" in ar.data_type and ar.act_bits >= 16 and ar.super_group_size is None
+
+
+def is_wint_a16(ar):
+    """Backward-compatible alias for `is_wint_woq()`."""
+    return is_wint_woq(ar)
 
 
 def _is_weight_fp8_activation_static_fp8(
@@ -69,14 +96,56 @@ def is_wfp8afp8(ar):
         return False
 
 
+def is_wint8aint8(ar):
+    if ("int8" in ar.act_data_type or ("int" in ar.act_data_type and ar.act_bits == 8)) and (
+        "int8" in ar.data_type or ("int" in ar.data_type and ar.bits == 8)
+    ):
+        return True
+    else:
+        return False
+
+
 def is_static_wfp8afp8(ar_or_format: Union[str, Callable]) -> bool:
     if isinstance(ar_or_format, str):
-        return "fp8_static" in ar_or_format
+        return "fp8_static" in ar_or_format.lower()
     if ar_or_format.act_dynamic:
         return False
     if is_wfp8afp8(ar_or_format):
         return True
     return False
+
+
+def is_dynamic_wint8aint8(ar_or_format: Union[str, Callable]) -> bool:
+    if isinstance(ar_or_format, str):
+        return "int8_w8a8" in ar_or_format.lower()
+    if not ar_or_format.act_dynamic:
+        return False
+    if is_wint8aint8(ar_or_format):
+        return True
+    return False
+
+
+def is_wint4aint4(ar_or_scheme: Union[str, Callable]):
+    if isinstance(ar_or_scheme, str):
+        return "int4" in ar_or_scheme.lower()
+    elif (
+        "int4" in ar_or_scheme.act_data_type or ("int" in ar_or_scheme.act_data_type and ar_or_scheme.act_bits == 4)
+    ) and ("int4" in ar_or_scheme.data_type or ("int" in ar_or_scheme.data_type and ar_or_scheme.bits == 4)):
+        return True
+    return False
+
+
+def is_dynamic_afp8(ar_or_format: Callable) -> bool:
+    return ar_or_format.act_dynamic and ar_or_format.act_data_type.startswith("fp") and ar_or_format.act_bits == 8
+
+
+def is_block_wfp8(ar_or_format: Callable) -> bool:
+    return (
+        isinstance(ar_or_format.group_size, tuple)
+        and len(ar_or_format.group_size) == 2
+        and ar_or_format.data_type.startswith("fp")
+        and ar_or_format.bits == 8
+    )
 
 
 def block_forward(
@@ -111,27 +180,38 @@ def block_forward(
     if "alibi" in input_others.keys() and input_others["alibi"] is not None:
         alibi = input_others["alibi"]
         input_others["alibi"] = alibi.reshape(-1, alibi.shape[2], alibi.shape[3])
+
+    from auto_round.special_model_handler import prepare_special_model_block_inputs
+
+    input_others, input_tuple = prepare_special_model_block_inputs(block, input_ids, input_others, input_tuple)
+
+    # Use the block's actual parameter name for the first positional argument.
+    import inspect as _inspect
+
+    param_names = [p for p in _inspect.signature(block.forward).parameters.keys() if p != "self"]
+    block_input_kwarg = param_names[0] if param_names else "hidden_states"
+    if block_input_kwarg not in input_others:
+        input_others[block_input_kwarg] = input_ids
+
+    # Convert positional inputs to keyword args for any remaining positional parameters.
+    positional_inputs = input_tuple or ()
+    if positional_inputs:
+        for i, val in enumerate(positional_inputs):
+            param_idx = i + 1  # hidden_states is params[0]
+            if param_idx < len(param_names):
+                param_name = param_names[param_idx]
+                if param_name not in input_others:
+                    input_others[param_name] = val
+        positional_inputs = ()
+
     if amp:
         with autocast(device_type=str(device).split(":")[0], dtype=amp_dtype):  # pragma: no cover
-            output = block(input_ids, *input_tuple, **input_others)
+            output = block(**input_others)
     else:
-        output = block(input_ids, *input_tuple, **input_others)
+        output = block(**input_others)
     if isinstance(output_return_id, int) and (isinstance(output, list) or isinstance(output, tuple)):
         output = output[output_return_id]
     return output
-
-
-def check_and_mark_fp8_model(model: torch.nn.Module) -> bool:
-    if is_fp8_model(model):
-        return True
-    for n, m in model.named_modules():
-        if is_fp8_linear(m):
-            m.is_fp8_linear = True
-            if not hasattr(model, "is_fp8"):
-                model.is_fp8 = True
-    if hasattr(model, "is_fp8"):
-        return True
-    return False
 
 
 def check_skippable_keywords(key):
@@ -146,8 +226,14 @@ def check_skippable_keywords(key):
 
 
 def check_need_act_calibration(
-    is_act_dynamic: Union[bool, None], act_data_type: Union[str, None] = None, act_bits: Union[int, None] = 16
+    is_act_dynamic: Union[bool, None],
+    act_data_type: Union[str, None] = None,
+    act_bits: Union[int, None] = 16,
+    static_kv_dtype: Union[str, None] = None,
+    static_attention_dtype: Union[str, None] = None,
 ) -> bool:
+    if static_kv_dtype is not None or static_attention_dtype is not None:
+        return True
     if act_bits is None or act_bits > 8:
         return False
     # None is dynamic
@@ -158,56 +244,18 @@ def check_need_act_calibration(
     return False
 
 
-def check_awq_gemm_compatibility(model, bits, group_size, sym, layer_configs=None):
-    """Checks if a model is compatible with the AutoAWQ GEMM kernel.
-
-    Args:
-        model: The model object to evaluate, typically a PyTorch model.
-        bits (int): The number of bits for quantization (must be 4 for compatibility).
-        group_size (int): The group size for quantization.
-        sym (bool): Whether symmetric quantization is used (not utilized in the current function logic).
-        layer_configs (dict, optional): A dictionary mapping layer names to configurations, where each
-            configuration can specify a custom number of bits for the layer.
-
-    Returns:
-        tuple: A tuple containing:
-            - bool: `True` if the model is compatible, `False` otherwise.
-            - str: An error message describing why the model is incompatible, or an empty string if compatible.
-    """
-    from auto_round.utils.model import get_layer_names_in_block, get_module
-
-    if bits != 4:
-        return False, "AutoAWQ GEMM kernel only supports 4 bits"
-    for n, m in model.named_modules():
-        if type(m) == transformers.pytorch_utils.Conv1D:
-            return False, "AutoAWQ GEMM kernel does not support conv1d"
-
-    layer_names = get_layer_names_in_block(model)
-    for layer_name in layer_names:
-        if (
-            layer_configs is not None
-            and layer_name in layer_configs.keys()
-            and layer_configs[layer_name].get("bits", bits) > 8
-        ):
-            continue
-
-        layer = get_module(model, layer_name)
-        if layer.in_features % group_size != 0:
-            return False, f"Layer {layer_name} in_features is not multiple of group_size {group_size}"
-        if layer.out_features % (32 // bits) != 0:
-            return False, f"Layer {layer_name} out_features is not multiple of 32 // bits"
-
-    return True, ""
-
-
 def collect_best_params(block, cache_device="cpu"):
     """Collect the best parameters from the block to the specified device."""
     params = {}
-    for n, m in block.named_modules():
-        if hasattr(m, "orig_layer"):
-            params[n] = {}
-            for key in m.params.keys():
-                params[n][key] = m.params[key].data.to(cache_device, copy=True)
+    if hasattr(block, "orig_layer"):
+        for key in block.params.keys():
+            params[key] = block.params[key].data.to(cache_device, copy=True)
+    else:
+        for n, m in block.named_modules():
+            if hasattr(m, "orig_layer"):
+                params[n] = {}
+                for key in m.params.keys():
+                    params[n][key] = m.params[key].data.to(cache_device, copy=True)
     return params
 
 
@@ -235,6 +283,63 @@ def infer_bits_by_data_type(data_type: str):
     return None
 
 
+def _get_safetensor_layer_names_not_in_model(model, all_module_names: list) -> list:
+    """Collect layer names from safetensor files that are not loaded into the model.
+
+    Some tensors (e.g. MTP layers) exist in the original checkpoint but are not
+    instantiated by ``transformers``.  This function discovers them so that regex
+    patterns in ``layer_config`` can still match them.
+
+    Returns:
+        List of layer names (the path without the ``.weight`` suffix) for weight
+        tensors present in the safetensor files but absent from *all_module_names*.
+    """
+    name_or_path = None
+    if hasattr(model, "config") and hasattr(model.config, "name_or_path"):
+        name_or_path = model.config.name_or_path
+    if not name_or_path:
+        return []
+
+    if not os.path.isdir(name_or_path):
+        try:
+            from auto_round.utils.model import download_hf_model
+
+            name_or_path = download_hf_model(name_or_path)
+        except Exception as e:
+            logger.debug(f"Could not resolve source model path to check for missing tensors: {e}")
+            return []
+
+    try:
+        from safetensors import safe_open
+    except ImportError:
+        return []
+
+    # Build tensor-name list from the safetensors index or single file
+    source_index_file = os.path.join(name_or_path, "model.safetensors.index.json")
+    source_single_file = os.path.join(name_or_path, "model.safetensors")
+
+    tensor_names: list = []
+    if os.path.exists(source_index_file):
+        with open(source_index_file) as f:
+            src_index = json.load(f)
+        tensor_names = list(src_index["weight_map"].keys())
+    elif os.path.exists(source_single_file):
+        with safe_open(source_single_file, framework="pt", device="cpu") as f:
+            tensor_names = list(f.keys())
+    else:
+        return []
+
+    module_name_set = set(all_module_names)
+    extra_layer_names = []
+    for tensor_name in tensor_names:
+        if not tensor_name.endswith(".weight"):
+            continue
+        layer_name = tensor_name[: -len(".weight")]
+        if layer_name not in module_name_set:
+            extra_layer_names.append(layer_name)
+    return extra_layer_names
+
+
 def set_layer_config(
     model: torch.nn.Module,
     layer_config: dict[str, Union[str, dict, "QuantizationScheme"]],
@@ -243,17 +348,19 @@ def set_layer_config(
     supported_types: tuple,
     inner_supported_types: tuple,
     quant_block_list=None,
-    fp_layers: str = "",
+    ignore_layers: str = "",
     quant_lm_head: bool = False,
     enable_gguf_official_mixed: bool = True,
     is_mllm: bool = False,
+    fill_default_value=True,
+    gguf_format_name: str = None,
 ) -> tuple[dict, bool, dict]:
     """
     Normalize, validate, and expand layer-specific quantization configs.
     Returns (final_layer_config, has_quant_layer_outside_block)
     """
 
-    from auto_round.schemes import get_gguf_scheme
+    from auto_round.schemes import QuantizationScheme, get_gguf_scheme, preset_name_to_scheme
     from auto_round.utils.model import get_layer_names_in_block, get_lm_head_name, get_module, is_separate_lm_head
 
     # ---- helpers -------------------------------------------------
@@ -261,6 +368,10 @@ def set_layer_config(
         """Assign scheme values as attributes to matched modules."""
         for layer_name, scheme in layer_config.items():
             module = get_module(model, layer_name)
+            if module is None:
+                # Layer exists in safetensor files but is not loaded into the model
+                # (e.g. MTP layers that transformers does not instantiate). Skip.
+                continue
             for attr, value in scheme.items():
                 setattr(module, attr, value)
 
@@ -271,12 +382,17 @@ def set_layer_config(
         elif isinstance(item, QuantizationScheme):
             config = asdict(item)
         elif isinstance(item, dict):
+            # "in_blocks" is an internal bookkeeping key injected by LLM-Compressor;
+            # silently drop it before validation.
+            item = {k: v for k, v in item.items() if k != "in_blocks"}
+            scheme_name = item.pop("scheme", None)
+            config = asdict(preset_name_to_scheme(scheme_name.upper())) if scheme_name is not None else {}
             invalid = set(item) - set(scheme_keys + ("fixed_by_user", "scale_dtype"))
             if invalid:
                 raise ValueError(
                     f"Invalid keys {invalid} in layer_config for '{layer_name}'. " f"Allowed keys: {scheme_keys}"
                 )
-            config = dict(item)
+            config.update(item)
         else:
             raise TypeError(
                 f"Unsupported type for layer_config[{layer_name}]: {type(item)}. "
@@ -288,11 +404,17 @@ def set_layer_config(
         return config
 
     # ---- main logic ----------------------------------------------
+    extra_scheme_keys = ("scale_dtype",)
     scheme_keys = tuple(f.name for f in fields(QuantizationScheme)) + ("scale_dtype",)
     layer_config = copy.deepcopy(layer_config) or {}
+    ignore_layer_patterns = set()
+    if ignore_layers:
+        ignore_layers = ignore_layers.replace(" ", "").split(",")
+        ignore_layers = [name + "." if name[-1].isdigit() else name for name in ignore_layers]
+        ignore_layer_patterns = set(ignore_layers)
 
-    # 1. fp_layers -> force 16
-    for name in get_fp_layer_names(model, fp_layers):
+    # 1. ignore_layers -> force 16
+    for name in get_fp_layer_names(model, ignore_layers):
         layer_config[name] = {
             "bits": 16,
             "act_bits": 16,
@@ -319,13 +441,22 @@ def set_layer_config(
     else:
         default_dict = asdict(default_scheme)
     default_dict["scale_dtype"] = default_scale_dtype
+
+    # In AutoScheme with mixed gguf:q4_k_m, the super_group_size of gguf:q8_0 layer is None,
+    # which should not be filled by default q4km again
     for cfg in layer_config.values():
         for key in scheme_keys:
-            cfg.setdefault(key, copy.deepcopy(default_dict.get(key)))
+            if fill_default_value:
+                cfg.setdefault(key, copy.deepcopy(default_dict.get(key)))
+            else:
+                if key in extra_scheme_keys:
+                    cfg.setdefault(key, copy.deepcopy(default_dict.get(key)))
+                else:
+                    cfg.setdefault(key, None)
 
     # 5. collect supported modules
     embedding_types = (torch.nn.Embedding,)
-    gguf_name = get_gguf_scheme(default_scheme)
+    gguf_name = gguf_format_name or get_gguf_scheme(default_scheme)
     if gguf_name:
         if torch.nn.Embedding not in supported_types:
             supported_types = (*supported_types, torch.nn.Embedding)
@@ -345,6 +476,10 @@ def set_layer_config(
         all_module_names.append(n)
         # cleanup stale attributes
         for key in scheme_keys:
+            # `rotation_config` on the root model carries the active
+            # Hadamard rotation state (weights + hooks)
+            if n == "" and key == "rotation_config":
+                continue
             if hasattr(m, key):
                 delattr(m, key)
         if type(m) not in supported_types and m.__class__.__name__ not in inner_supported_types:
@@ -352,6 +487,10 @@ def set_layer_config(
         all_supported_layer_names.append(n)
         if isinstance(m, embedding_types) or m.__class__.__name__.endswith("Embedding"):
             embedding_layer_names.append(n)
+
+    # Also include layer names from safetensor files not loaded into the model
+    # (e.g. MTP layers that transformers does not instantiate).
+    safetensor_only_names = _get_safetensor_layer_names_not_in_model(model, all_module_names)
 
     # 6. expand regex configs
     regex_config = {}
@@ -361,19 +500,32 @@ def set_layer_config(
         if name in all_module_names:
             m = get_module(model, name)
             if len(list(m.children())) == 0 and type(m) not in supported_types:
-                layer_config.pop(name)
-                logger.warning(f"{name} is not supported in current scheme, ignoring its setting in `layer_config`")
+                val = layer_config.pop(name)
+                if name in ignore_layer_patterns:
+                    # Keep unsupported ignore_layers entries so export can serialize
+                    # them into regex-based extra_config for loaders like vLLM INC.
+                    regex_config[name] = val
+                else:
+                    logger.warning(
+                        f"'{name}' exists in the model but is not a supported quantization target "
+                        f"in the current scheme, ignoring its setting in `layer_config`"
+                    )
                 continue
 
-        regex = re.compile(name)
+        regex = re.compile(to_standard_regex(name))
         matched = [ln for ln in all_supported_layer_names if regex.search(ln)]
-        if not matched:
-            raise ValueError(f"Invalid '{name}' in layer_config, no match found.")
+        safetensor_only_matched = [ln for ln in safetensor_only_names if regex.search(ln)]
+        # skip it for mtp layers not loaded in transformers
+        if not matched and not safetensor_only_matched:
+            # type(mlp.gate) is Qwen3VLMoeTextTopKRouter instead of Linear
+            logger.warning_once(
+                f"Layer name or regex '{name}' in layer_config does not match any supported layers. "
+                + "Please check for typos or update the regex pattern, ignore it for now"
+            )
         val = layer_config.pop(name)
         regex_config[name] = val  # keep regex config
         for match in matched:
             layer_config[match] = val
-    # regex_config = None if len(regex_config)==0 else regex_config
 
     # 7. lm_head
     lm_head_name = get_lm_head_name(model)
@@ -402,8 +554,15 @@ def set_layer_config(
             if type(m) in supported_types or m.__class__.__name__ in inner_supported_types:
                 if m.weight.shape[0] % 32 or m.weight.shape[1] % 32:
                     layer_config.setdefault(n, copy.deepcopy(default_dict))
-                    layer_config[n].update({"bits": 16, "act_bits": 16, "data_type": "fp",
-                                            "act_data_type": "float", "fixed_by_user": True})
+                    layer_config[n].update(
+                        {
+                            "bits": 16,
+                            "act_bits": 16,
+                            "data_type": "fp",
+                            "act_data_type": "fp",
+                            "fixed_by_user": True,
+                        }
+                    )
                     logger.warning_once(f"{n} skipped quantization (shape not divisible by 32).")
     # enforce shape divisibility for mxfp/nvfp
     if (is_nv_fp(default_dict["data_type"]) or is_mx_fp(default_dict["data_type"])) and not gguf_name:
@@ -495,115 +654,6 @@ def gguf_type_fallback(gguf_type: str) -> str:
     return gguf_type
 
 
-def gguf_args_check(args_or_ar, formats: list[str] = None, model_type=ModelType.TEXT):
-    import argparse
-
-    from auto_round.export.export_to_gguf.convert import download_convert_file
-    from auto_round.logger import logger
-    from auto_round.utils.model import download_or_get_path, get_gguf_architecture
-
-    formats = sorted(formats, key=lambda x: len(x))
-    export_gguf = False
-    for f in formats:
-        if f.startswith("gguf"):
-            export_gguf = True
-
-        if f.startswith("gguf") and f not in GGUF_CONFIG:
-            logger.error(f"{f} is not supported, please check.")
-
-    redownload = False
-    if export_gguf:
-        try:
-            from auto_round.export.export_to_gguf.convert_hf_to_gguf import (  # pylint: disable=E0401
-                ModelBase,
-                ModelType,
-                get_model_architecture,
-            )
-
-            if isinstance(args_or_ar.model, str):
-                model_path = args_or_ar.model
-            else:
-                model_path = args_or_ar.model.name_or_path
-            if not os.path.isdir(model_path):
-                model_path = download_or_get_path(model_path, args_or_ar.platform)
-            model_architecture = get_gguf_architecture(model_path, model_type=ModelType.TEXT)
-            if model_architecture not in ModelBase._model_classes[ModelType.TEXT]:
-                logger.warning(
-                    f"Current version of gguf export does not support for {model_architecture},"
-                    " will re-download dependency file. Please restart the task."
-                )
-                redownload = True
-        except ModuleNotFoundError as e:
-            if "convert_hf_to_gguf" in str(e):
-                logger.warning("GGUF export dependency file is not found, download from github.")
-                redownload = True
-        except AttributeError as e:
-            raise ImportError(
-                "Please use the latest gguf-py, you can use the following command to install it:\n"
-                "git clone https://github.com/ggml-org/llama.cpp.git && cd llama.cpp/gguf-py && pip install ."
-            )
-        download_convert_file(redownload)
-
-        try:
-            from auto_round.export.export_to_gguf.convert_hf_to_gguf import (  # pylint: disable=E0401
-                ModelBase,
-                ModelType,
-            )
-        except ImportError as e:
-            raise ImportError(
-                "Please use the latest gguf-py, you can use the following command to install it:\n"
-                "git clone https://github.com/ggml-org/llama.cpp.git && cd llama.cpp/gguf-py && pip install ."
-            )
-        if isinstance(args_or_ar.model, str):
-            model_path = args_or_ar.model
-        else:
-            model_path = args_or_ar.model.name_or_path
-        if not os.path.isdir(model_path):
-            model_path = download_or_get_path(model_path, args_or_ar.platform)
-        model_architecture = get_gguf_architecture(model_path, model_type=ModelType.TEXT)
-        if model_architecture not in ModelBase._model_classes[ModelType.TEXT]:
-            logger.error(f"Model {model_architecture} is not supported to export gguf format.")
-            sys.exit(1)
-
-    pattern = re.compile(r"q\d_k")
-    pre_dq_format = ""
-    unsupported_list, reset_list = [], []
-    for format in GGUF_CONFIG:
-        if format in formats:
-            if format == "q6_k_s":
-                logger.warning("Please note that q6_k_s is q6_k.")
-
-            if re.search(pattern, format):
-                if pre_dq_format and re.search(pattern, format).group() not in pre_dq_format:
-                    logger.error(f"Cannot export {pre_dq_format} and {format} at the same time.")
-                    sys.exit(-1)
-                else:
-                    pre_dq_format = format
-
-            unsupported_list, reset_list = [], []
-            gguf_config = GGUF_CONFIG[format]
-            for k, v in gguf_config.items():
-                if not hasattr(args_or_ar, k):
-                    continue
-                if k == "data_type":
-                    if re.search(r"q\d_1", format) and len(formats) > 1:
-                        v = "int"
-                if k == "sym" and isinstance(args_or_ar, argparse.Namespace):
-                    k = "asym"
-                    v = not v
-                if getattr(args_or_ar, k) != v:
-                    unsupported_list.append(f"{k}={getattr(args_or_ar, k)}")
-                    reset_list.append(f"{k}={v}")
-                    setattr(args_or_ar, k, v)
-            if len(unsupported_list) > 0:
-                logger.info(
-                    f"format {format} does not support for {', '.join(unsupported_list)},"
-                    f" reset to {', '.join(reset_list)}."
-                )
-    # Removed obsolete commented-out block for improved readability and maintainability.
-    return args_or_ar
-
-
 def get_gguf_qtype_by_layer_config(layer_config):
     import gguf  # pylint: disable=E0401
 
@@ -666,23 +716,27 @@ def get_layer_config_by_gguf_format(layer_config, target_gguf_format: str, model
 
     import gguf  # pylint: disable=E0401
 
-    from auto_round.utils.common import MM_KEYS, LazyImport
-    from auto_round.utils.model import get_lm_head_name, get_module
+    from auto_round.export.export_to_gguf.llama_cpp_conversion import get_conversion
+    from auto_round.schemes import QuantizationScheme, get_gguf_scheme
+    from auto_round.utils.common import MM_MODULE_KEYS
+    from auto_round.utils.model import get_lm_head_name, get_module, is_separate_lm_head
 
-    # from auto_round.export.export_to_gguf.convert import ModelBase, get_model_architecture
-    convert_hf_to_gguf = LazyImport("auto_round.export.export_to_gguf.convert_hf_to_gguf")
-
-    model_architecture = convert_hf_to_gguf.get_model_architecture(
-        hparams=model.config.to_dict(), model_type=model_type
-    )
+    try:
+        hparams = model.config.to_dict()
+        conversion = get_conversion(hparams=hparams, model_type=model_type)
+        model_architecture = conversion.get_model_architecture(
+            hparams=hparams, model_type=conversion.model_type(model_type)
+        )
+    except AttributeError as e:
+        raise ImportError(
+            "Please use the latest gguf-py, you can use the following command to install it:\n"
+            "git clone https://github.com/ggml-org/llama.cpp.git && cd llama.cpp/gguf-py"
+            " && pip install . sentencepiece"
+        )
     try:
         if model_type != ModelType.TEXT:
-            model_class_vision = convert_hf_to_gguf.ModelBase.from_model_architecture(
-                model_architecture, model_type=model_type
-            )
-        model_class = convert_hf_to_gguf.ModelBase.from_model_architecture(
-            model_architecture, model_type=ModelType.TEXT
-        )
+            model_class_vision = conversion.get_model_class(model_architecture, model_type=model_type)
+        model_class = conversion.get_model_class(model_architecture, model_type=ModelType.TEXT)
 
     except NotImplementedError:
         return layer_config, {}
@@ -728,29 +782,44 @@ def get_layer_config_by_gguf_format(layer_config, target_gguf_format: str, model
     tie_word_embeddings = True
     if hasattr(model, "config") and hasattr(model.config, "tie_word_embeddings"):
         tie_word_embeddings = model.config.tie_word_embeddings
+    tie_word_embeddings &= not is_separate_lm_head(model)
 
-    n_gqa = 1
-    if (
-        hasattr(model, "config")
-        and hasattr(model.config, "num_attention_heads")
-        and hasattr(model.config, "num_key_value_heads")
-    ):
-        n_gqa = model.config.num_attention_heads // model.config.num_key_value_heads
-    n_expert = 0
-    for name in ["num_experts", "num_local_experts", "n_routed_experts"]:
-        if hasattr(model.config, name):
-            n_expert = getattr(model.config, name)
-
-    i_attention_wv = 0
-    i_ffn_down = 0
+    dtype_selector = GGUFDTypeSelector(
+        hparams, gguf_format_to_ftype(target_gguf_format), model_class.model_arch, n_layer
+    )
     layer_config_copy = copy.deepcopy(layer_config)
-    target_bits = None
+    base_target_bits = None
     if inner_gguf_format.startswith("gguf:q") and len(inner_gguf_format) >= 7 and (inner_gguf_format[6]).isdigit():
-        target_bits = int(inner_gguf_format[6])
+        base_target_bits = int(inner_gguf_format[6])
+
+    def _resolve_gguf_name(layer_name):
+        if model_type != ModelType.TEXT and any([key in layer_name for key in MM_MODULE_KEYS]):
+            gguf_layer_name = tensor_map_vision.get_name(layer_name)
+            if gguf_layer_name is None:
+                for key in MM_MODULE_KEYS:
+                    gguf_layer_name = tensor_map_vision.get_name(layer_name.replace(f".{key}", ""))
+                    if gguf_layer_name is not None:
+                        break
+        else:
+            gguf_layer_name = tensor_map.get_name(layer_name)
+            if gguf_layer_name is None:
+                gguf_layer_name = tensor_map.get_name(layer_name.replace(".language_model", ""))
+        return gguf_layer_name
+
+    dtype_selector.n_attention_wv = sum(
+        1
+        for layer_name, config in layer_config_copy.items()
+        if check_to_quantized(config)
+        and (gguf_name := _resolve_gguf_name(layer_name))
+        and any(key in gguf_name for key in ("attn_v", "attn_qkv", "attn_kv_b"))
+    )
 
     for layer_name, config in layer_config_copy.items():
         if not check_to_quantized(config):
             continue
+        # Reset target_bits each iteration to prevent lm_head/embedding settings
+        # from bleeding into subsequent block layers and bypassing their special logic.
+        target_bits = base_target_bits
         new_type = GGUF_CONFIG[target_gguf_format]["mostly"]
         layer = get_module(model, layer_name)
         if type(layer) == transformers.pytorch_utils.Conv1D:
@@ -762,21 +831,12 @@ def get_layer_config_by_gguf_format(layer_config, target_gguf_format: str, model
         if lm_head_name is not None and layer_name == lm_head_name:
             target_bits = int(re.search("gguf:q([0-9]{1,})_[01k]", GGUF_CONFIG[target_gguf_format]["lm_head"]).group(1))
         if isinstance(layer, torch.nn.Embedding):
+            embedding_format_key = "lm_head" if tie_word_embeddings else "embedding"
             target_bits = int(
-                re.search("gguf:q([0-9]{1,})_[01k]", GGUF_CONFIG[target_gguf_format]["embedding"]).group(1)
+                re.search("gguf:q([0-9]{1,})_[01k]", GGUF_CONFIG[target_gguf_format][embedding_format_key]).group(1)
             )
 
-        if model_type != ModelType.TEXT and any([key in layer_name for key in MM_KEYS]):
-            gguf_name = tensor_map_vision.get_name(layer_name)
-            if gguf_name is None:
-                for key in MM_KEYS:
-                    gguf_name = tensor_map_vision.get_name(layer_name.replace(f".{key}", ""))
-                    if gguf_name is not None:
-                        break
-        else:
-            gguf_name = tensor_map.get_name(layer_name)
-            if gguf_name is None:
-                gguf_name = tensor_map.get_name(layer_name.replace(".language_model", ""))
+        gguf_name = _resolve_gguf_name(layer_name)
         bits_index = 6
         if config.get("fixed_by_user", False):
             if "bits" not in config:
@@ -784,7 +844,7 @@ def get_layer_config_by_gguf_format(layer_config, target_gguf_format: str, model
                     f"Setting layer_config requires providing bits, {layer_name} has not bits,"
                     f" using bits={target_bits} instead."
                 )
-                new_type = new_type[:bits_index] + target_bits + new_type[bits_index + 1 :]
+                new_type = new_type[:bits_index] + str(target_bits) + new_type[bits_index + 1 :]
             else:
                 config_tmp = config.copy()
                 scheme_keys = [f.name for f in fields(QuantizationScheme)]
@@ -805,17 +865,8 @@ def get_layer_config_by_gguf_format(layer_config, target_gguf_format: str, model
                             f"the setting in layer_config {layer_name} "
                             f"could not match any supported gguf format, please have a check."
                         )
-                    else:
-                        logger.warning_once(
-                            f"the setting in layer_config {layer_name} "
-                            f"could not match any supported gguf format, reset to {new_type}"
-                        )
+
                 new_type = new_type[:bits_index] + str(config["bits"]) + new_type[bits_index + 1 :]
-            new_type = _search_gguf_type(new_type)
-            if new_type is None:
-                raise ValueError(f"invalid bit setting for {layer_name}")
-        elif target_bits is not None and "bits" in config and config["bits"] != target_bits:
-            new_type = new_type[:bits_index] + str(config["bits"]) + new_type[bits_index + 1 :]
             new_type = _search_gguf_type(new_type)
             if new_type is None:
                 raise ValueError(f"invalid bit setting for {layer_name}")
@@ -827,121 +878,19 @@ def get_layer_config_by_gguf_format(layer_config, target_gguf_format: str, model
             elif new_type != "gguf:q8_0":
                 new_type = "gguf:q6_k"
         elif lm_head_name is not None and layer_name == lm_head_name and tie_word_embeddings:
-            # new_type = GGUF_CONFIG[target_gguf_format]["lm_head"]
             continue
         elif isinstance(layer, torch.nn.Embedding):
-            if "embedding" in GGUF_CONFIG[target_gguf_format]:
-                new_type = GGUF_CONFIG[target_gguf_format]["embedding"]
-        elif gguf_name is None:
-            pass
-        # attn_v
-        elif "attn_v" in gguf_name:
-            if target_gguf_format == "gguf:q2_k":
-                new_type = "gguf:q4_k" if n_gqa >= 4 else "gguf:q3_k"
-            elif target_gguf_format == "gguf:q2_k_s" and n_gqa >= 4:
-                new_type = "gguf:q4_k"
-            elif target_gguf_format == "gguf:q3_k_m":
-                new_type = "gguf:q5_k" if i_attention_wv < 2 else "gguf:q4_k"
-            elif target_gguf_format == "gguf:q3_k_l":
-                new_type = "gguf:q5_k"
-            elif (target_gguf_format == "gguf:q4_k_m" or target_gguf_format == "gguf:q5_k_m") and _use_more_bits(
-                i_layer, n_layer
-            ):
-                new_type = "gguf:q6_k"
-            elif target_gguf_format == "gguf:q4_k_s" and i_attention_wv < 4:
-                new_type = "gguf:q5_k"
-            ##TODO check which models are be grouped into to LLM_TYPE_70B
-            # if (qs.model.type == LLM_TYPE_70B) {
-            # // In the 70B model we have 8 heads sharing the same attn_v weights.
-            # As a result, the attn_v.weight tensor is
-            # // 8x smaller compared to attn_q.weight.Hence, we can get a nice boost in quantization accuracy with
-            # // nearly negligible increase in model size by quantizing this tensor with more bits:
-            #     if
-            # (new_type == GGML_TYPE_Q3_K | | new_type == GGML_TYPE_Q4_K)
-            # new_type = GGML_TYPE_Q5_K;
-            # }
-            if n_expert == 8:
-                new_type = "gguf:q8_k"
-            i_attention_wv += 1
-
-        elif "attn_k" in gguf_name:
-            if n_expert == 8:
-                new_type = "gguf:q8_0"
-        # ffn_down
-        elif "ffn_down" in gguf_name:
-            if target_gguf_format == "gguf:q2_k":
-                new_type = "gguf:q3_k"
-            elif target_gguf_format == "gguf:q2_k_s":
-                if i_layer < n_layer / 8:
-                    new_type = "gguf:q4_k"
-            elif target_gguf_format == "gguf:q3_k_m":
-                if i_layer < n_layer / 16:
-                    new_type = "gguf:q5_k"
-                elif gguf.MODEL_ARCH.FALCON == model_class.model_arch or _use_more_bits(i_layer, n_layer):
-                    new_type = "gguf:q4_k"
-                else:
-                    new_type = "gguf:q3_k"
-            elif target_gguf_format == "gguf:q3_k_l":
-                if gguf.MODEL_ARCH.FALCON == model_class.model_arch:
-                    new_type = "gguf:q4_k"
-                else:
-                    new_type = "gguf:q5_k"
-            elif target_gguf_format == "gguf:q4_k_m":
-                if gguf.MODEL_ARCH.FALCON == model_class.model_arch:
-                    if i_layer < n_layer // 16:
-                        new_type = "gguf:q6_k"
-                    elif _use_more_bits(i_layer, n_layer):
-                        new_type = "gguf:q5_k"
-                    else:
-                        new_type = "gguf:q4_k"
-                else:
-                    if _use_more_bits(i_layer, n_layer):
-                        new_type = "gguf:q6_k"
-            elif target_gguf_format == "gguf:q5_k_m" and _use_more_bits(i_layer, n_layer):
-                new_type = "gguf:q6_k"
-            elif (
-                target_gguf_format == "gguf:q4_k_s"
-                and model_class.model_arch != gguf.MODEL_ARCH.FALCON
-                and i_layer < n_layer / 8
-            ):
-                new_type = "gguf:q5_k"
-            elif (target_gguf_format == "gguf:q4_0" or target_gguf_format == "gguf:q5_0") and i_layer < n_layer / 8:
-                if target_gguf_format == "gguf:q4_0":
-                    new_type = "gguf:q4_1"
-                else:
-                    new_type = "gguf:q5_1"
-            i_ffn_down += 1
-
-        # attn_output
-        elif "attn_output" in gguf_name:
-            if gguf.MODEL_ARCH.FALCON != model_class.model_arch:
-                if n_expert == 8:
-                    if target_gguf_format in (
-                        "gguf:q2_k",
-                        "gguf:q3_k_s",
-                        "gguf:q3_k_m",
-                        "gguf:q4_k_s",
-                        "gguf:q4_k_m",
-                        "gguf:q5_k",
-                    ):
-                        new_type = "gguf:q5_k"
-                    elif target_gguf_format == "gguf:q2_k":
-                        new_type = "gguf:q3_k"
-                    elif target_gguf_format == "gguf:q3_k_m":
-                        new_type = "gguf:q4_k"
-                    elif target_gguf_format == "gguf:q3_k_l":
-                        new_type = "gguf:q5_k"
-            else:
-                if target_gguf_format == "gguf:q3_k_l":
-                    new_type = "gguf:q4_k"
-        # attn_qkv
-        elif "attn_qkv" in gguf_name:
-            if target_gguf_format in ("gguf:q3_k_m", "gguf:q3_k_l"):
-                new_type = "gguf:q4_k"
-            elif target_gguf_format == "gguf:q4_k_m":
-                new_type = "gguf:q5_k"
-            elif target_gguf_format == "gguf:q5_k_m":
-                new_type = "gguf:q5_k"
+            embedding_format_key = "lm_head" if tie_word_embeddings else "embedding"
+            if embedding_format_key in GGUF_CONFIG[target_gguf_format]:
+                new_type = GGUF_CONFIG[target_gguf_format][embedding_format_key]
+        elif target_bits is not None and "bits" in config and config["bits"] != target_bits:
+            new_type = new_type[:bits_index] + str(config["bits"]) + new_type[bits_index + 1 :]
+            new_type = _search_gguf_type(new_type)
+            if new_type is None:
+                raise ValueError(f"invalid bit setting for {layer_name}")
+        elif gguf_name is not None:
+            gguf_weight_name = gguf_name if gguf_name.endswith(".weight") else f"{gguf_name}.weight"
+            new_type = dtype_selector.select_gguf_type(gguf_weight_name, len(layer.weight.shape), i_layer or 0)
         new_block_size = GGML_QUANT_SIZES[new_type.split(":")[-1].lower()][0]
         if input_features % new_block_size != 0:
             new_type = _gguf_type_fallback(new_type)
@@ -983,7 +932,7 @@ def get_layer_config_by_gguf_format(layer_config, target_gguf_format: str, model
     return layer_config, gguf_format_config
 
 
-def get_fp_layer_names(model: torch.nn.Module, fp_layers: str):
+def get_fp_layer_names(model: torch.nn.Module, ignore_layers: str):
     """Identifies and returns layers in the model to exclude from quantization.
 
     This function processes a comma-separated list of fully precision (FP) layers,
@@ -992,7 +941,7 @@ def get_fp_layer_names(model: torch.nn.Module, fp_layers: str):
 
     Args:
         model (torch.nn.Module): The model whose layers will be inspected.
-        fp_layers (str): A comma-separated string of layer names to be excluded
+        ignore_layers (str): A comma-separated string of layer names to be excluded
             from quantization. Whitespace is ignored in this string.
 
     Returns:
@@ -1001,27 +950,27 @@ def get_fp_layer_names(model: torch.nn.Module, fp_layers: str):
     """
     from auto_round.utils import SUPPORTED_LAYER_TYPES
 
-    if not fp_layers:
+    if not ignore_layers:
         return []
-    fp_layers = fp_layers.replace(" ", "").split(",")
+
     all_layer_names = []
     for n, m in model.named_modules():
         if type(m) in SUPPORTED_LAYER_TYPES:
             all_layer_names.append(n)
     not_to_quantized_layers = []
 
-    for fp_layer in fp_layers:
+    for fp_layer in ignore_layers:
         if fp_layer == "":
             continue
         if fp_layer in all_layer_names:
             not_to_quantized_layers.append(fp_layer)
             continue
-        if fp_layer[-1].isdigit():
-            fp_layer = fp_layer + "."  ##tricky setting
         for name in all_layer_names:
             if fp_layer in name:
                 not_to_quantized_layers.append(name)
-    logger.trace(f"not_to_quantized_layers: {not_to_quantized_layers}")
+    not_to_quantized_layers.extend(ignore_layers)  # keep regex name for later use
+    if not_to_quantized_layers:
+        logger.info(f"Ignored layers: {compress_layer_names(not_to_quantized_layers)}")
     return not_to_quantized_layers
 
 
@@ -1076,244 +1025,6 @@ def reset_params(inputs):
         inputs["use_cache"] = False
 
 
-def immediate_saving(rounder: object, m: torch.nn.Module, name: str = None, last_group: bool = False):
-    """
-    Shard-saves the parameters of a model block (or group of blocks) immediately into disk,
-    accumulating tensors into size-limited shards, optionally finalizing all remaining
-    model weights when processing the last group.
-
-    Args:
-        rounder (object): The object of compressor.
-        m (torch.nn.Module): The current block (or composite module) whose parameters will be added to the shard set.
-        name (str): Override module name used as prefix for saved parameter keys. If None, falls back to m.tmp_name.
-        last_group (bool): If True, triggers final pass over the entire model to include unsaved weights,
-            writes shard index, renames shard files, copies source files, and releases temporary state.
-    """
-    import json
-    import os
-    from collections import OrderedDict
-
-    from auto_round.utils import clear_memory, get_module
-
-    # User configurable (can be preset on rounder)
-    max_shard_size = getattr(rounder, "max_shard_size", "5GB")
-    safe_serialization = getattr(rounder, "safe_serialization", True)
-    layer_names = rounder._get_quantized_layer_names_outside_blocks()
-    if len(layer_names) > 0 and name != layer_names[-1]:
-        last_group = False
-
-    def _parse_size(size_str: str) -> int:
-        s = size_str.strip().upper()
-        if s.endswith("GB"):
-            return int(s[:-2]) * (1024**3)
-        if s.endswith("MB"):
-            return int(s[:-2]) * (1024**2)
-        if s.endswith("KB"):
-            return int(s[:-2]) * 1024
-        return int(s)
-
-    # Init global accumulators (once)
-    if not hasattr(rounder, "_shard_init_done"):
-        rounder._shard_init_done = True
-        rounder._max_shard_bytes = _parse_size(str(max_shard_size))
-        rounder._use_safetensors = False
-        if safe_serialization:
-            try:
-                from safetensors.torch import save_file as _sf  # noqa
-
-                rounder._use_safetensors = True
-            except ImportError:
-                logger.warning("safe_serialization=True but safetensors not installed; fallback to torch.save.")
-        rounder._current_shard_tensors = OrderedDict()
-        rounder._current_shard_size = 0
-        rounder._shard_meta = []  # list of dicts: {file, params}
-        rounder._global_weight_map = {}  # param_name -> final shard file (filled after finalize)
-        rounder._shard_counter = 0
-        rounder._shard_suffix = "safetensors" if rounder._use_safetensors else "bin"
-        # new global counters
-        rounder._total_param_elems = 0
-        rounder._total_param_size_bytes = 0
-        # Directory
-        rounder._packed_blocks_root = os.path.join(rounder._get_save_folder_name(rounder.formats[0]), "")
-        os.makedirs(rounder._packed_blocks_root, exist_ok=True)
-
-    # Collect tensors directly from current (multi)block `m`
-    flat_tensors = OrderedDict()
-    for k, v in m.state_dict().items():
-        tmp_name = name if name is not None else m.tmp_name
-        if isinstance(v, torch.Tensor):
-            flat_tensors[f"{tmp_name}.{k}"] = v
-
-    # Append tensors into the running shard(s)
-    def _flush_current_shard():
-        if len(rounder._current_shard_tensors) == 0:
-            return
-        rounder._shard_counter += 1
-        tmp_name = f"model-shard-{rounder._shard_counter:05d}.{rounder._shard_suffix}"  # temporary name
-        tmp_path = os.path.join(rounder._packed_blocks_root, tmp_name)
-        if rounder._use_safetensors:
-            from safetensors.torch import save_file
-
-            save_file(rounder._current_shard_tensors, tmp_path)
-        else:
-            torch.save(rounder._current_shard_tensors, tmp_path)
-        params = list(rounder._current_shard_tensors.keys())
-        rounder._shard_meta.append({"tmp_file": tmp_name, "params": params})
-        for param in params:
-            free_module_name = param.rsplit(".", 1)[0]
-            free_module = get_module(rounder.model, free_module_name)
-
-            # free module only when all its parameters have been saved
-            free_flag = True
-            free_module_state_dict = free_module.state_dict()
-            already_saved_name = []
-            for _meta in rounder._shard_meta:
-                already_saved_name += _meta.get("params", [])
-            for free_module_key in free_module_state_dict:
-                free_module_key_full_name = f"{free_module_name}.{free_module_key}"
-                if free_module_key_full_name not in already_saved_name:
-                    free_flag = False
-            if free_flag:
-                free_module.to("meta")
-                del rounder._current_shard_tensors[param]
-        rounder._current_shard_tensors = OrderedDict()
-        rounder._current_shard_size = 0
-        clear_memory()
-
-    for pname, tensor in flat_tensors.items():
-        t_elems = tensor.numel()
-        t_size = t_elems * tensor.element_size()
-        # accumulate global stats
-        rounder._total_param_elems += t_elems
-        rounder._total_param_size_bytes += t_size
-        if t_size > rounder._max_shard_bytes:
-            _flush_current_shard()
-            rounder._current_shard_tensors[pname] = tensor
-            rounder._current_shard_size = t_size
-            _flush_current_shard()
-            continue
-        if rounder._current_shard_size + t_size > rounder._max_shard_bytes and rounder._current_shard_size > 0:
-            _flush_current_shard()
-        rounder._current_shard_tensors[pname] = tensor
-        rounder._current_shard_size += t_size
-
-    if last_group:
-
-        # 1) Add the remaining (unsaved) model weights into new shard(s),
-        # do not overwrite the already saved weights.
-        try:
-            full_sd = rounder.model.state_dict()
-        except Exception as e:
-            logger.warning(f"failed to obtain full state_dict for remaining weights: {e}")
-            full_sd = {}
-        tie_word_embeddings: bool = getattr(getattr(rounder.model, "config", None), "tie_word_embeddings", True)
-        for pname, tensor in full_sd.items():
-            if "lm_head" in pname and tie_word_embeddings:
-                continue
-            if not isinstance(tensor, torch.Tensor):
-                continue
-            # Check whether pname already stored in previous shards via _shard_meta
-            already_saved = False
-            for _meta in rounder._shard_meta:
-                if pname in _meta.get("params", []):
-                    already_saved = True
-                    break
-            if already_saved:
-                continue  # skip weights already saved
-            # Size accounting
-            t_elems = tensor.numel()
-            t_size = t_elems * tensor.element_size()
-
-            # Update global stats (these counters may already include earlier packed weights)
-            rounder._total_param_elems += t_elems
-            rounder._total_param_size_bytes += t_size
-
-            # If this tensor alone exceeds shard size -> dedicated shard
-            if t_size > rounder._max_shard_bytes:
-                _flush_current_shard()
-                rounder._current_shard_tensors[pname] = tensor.detach().cpu()
-                rounder._current_shard_size = t_size
-                _flush_current_shard()
-                continue
-
-            # If adding this tensor would overflow current shard -> flush current first
-            if rounder._current_shard_size + t_size > rounder._max_shard_bytes and rounder._current_shard_size > 0:
-                _flush_current_shard()
-
-            # Add to current shard
-            rounder._current_shard_tensors[pname] = tensor.detach().cpu()
-            rounder._current_shard_size += t_size
-
-        # 2) Flush any remaining unsaved leftover tensors
-        _flush_current_shard()
-
-        # 3) Finalize: rename temp shard files to HF-style names and build index
-        total_shards = rounder._shard_counter
-        if total_shards == 0:
-            logger.warning("no tensors saved across all blocks")
-        else:
-            final_names = []
-            for idx, meta in enumerate(rounder._shard_meta, start=1):
-                old_tmp = meta["tmp_file"]
-                old_path = os.path.join(rounder._packed_blocks_root, old_tmp)
-                if total_shards == 1:
-                    new_name = f"model.{rounder._shard_suffix}"
-                else:
-                    new_name = f"model-{idx:05d}-of-{total_shards:05d}.{rounder._shard_suffix}"
-                new_path = os.path.join(rounder._packed_blocks_root, new_name)
-                os.rename(old_path, new_path)
-                final_names.append(new_name)
-                for p in meta["params"]:
-                    rounder._global_weight_map[p] = new_name
-
-            index_fname = "model.safetensors.index.json" if rounder._use_safetensors else "model.bin.index.json"
-            index_path = os.path.join(rounder._packed_blocks_root, index_fname)
-            index_data = {
-                "metadata": {
-                    "format": "safetensors" if rounder._use_safetensors else "pytorch",
-                    "total_shards": total_shards,
-                    "total_parameters": int(getattr(rounder, "_total_param_elems", 0)),
-                    "total_size": int(getattr(rounder, "_total_param_size_bytes", 0)),
-                },
-                "weight_map": rounder._global_weight_map,
-            }
-            if total_shards > 1:
-                with open(index_path, "w", encoding="utf-8") as f:
-                    json.dump(index_data, f, indent=2)
-            logger.info(
-                f"saved {total_shards} shard(s) (HF-style, including remaining unsaved weights) to "
-                f"{rounder._packed_blocks_root} (index: {index_fname})"
-            )
-
-            try:
-                copy_python_files_from_model_cache(rounder.model, rounder._get_save_folder_name(rounder.formats[0]))
-            except Exception as e:
-                logger.warning("Skipping source model Python file copy due to error: %s", e)
-
-        # 4) Cleanup attributes to release memory after final shard is written
-        try:
-            attrs_to_cleanup = [
-                "_current_shard_tensors",
-                "_current_shard_size",
-                "_shard_counter",
-                "_max_shard_bytes",
-                "_use_safetensors",
-                "_shard_suffix",
-                "_packed_blocks_root",
-                "_total_param_elems",
-                "_total_param_size_bytes",
-                "_shard_init_done",
-                "_shard_meta",
-                "_global_weight_map",
-            ]
-            for _attr in attrs_to_cleanup:
-                if hasattr(rounder, _attr):
-                    delattr(rounder, _attr)
-            clear_memory()
-        except Exception as _cleanup_err:
-            logger.warning(f"shard cleanup warning: {_cleanup_err}")
-
-
 class IndexSampler:
     """A cyclic sampler that returns shuffled index batches.
 
@@ -1365,3 +1076,120 @@ class IndexSampler:
         batch = self.indices[self.index : self.index + self.batch_size]
         self.index += self.batch_size
         return batch
+
+
+def _get_quantized_layer_names_outside_blocks(model, layer_config, supported_types, quant_block_list) -> list:
+    """Gets the names of quantized layers outside blocks in the model.
+
+    Returns:
+        list: List of layer names outside blocks.
+    """
+    if layer_config is None or len(layer_config) == 0:
+        return []
+
+    layer_names = []
+    all_layers_in_block = get_layer_names_in_block(model, supported_types, quant_block_list)
+
+    for key in layer_config.keys():
+        if key in all_layers_in_block:
+            continue
+        layer = get_module(model, key)
+        if layer is None:
+            logger.error(f"could not find layer {key} in the model, exit...")
+            exit(-1)
+        if type(layer) in supported_types and check_to_quantized(layer_config[key]):
+            layer_names.append(key)
+
+    return layer_names
+
+
+def _get_diffusion_save_folder_name(format) -> str:
+    """Generates the save folder name based on the provided format string.
+
+    If there are multiple formats to handle, the function creates a subfolder
+    named after the format string with special characters replaced. If there's
+    only one format, it returns the original output directory directly.
+
+    Args:
+        format_str (str): The format identifier (e.g., 'gguf:q2_k_s').
+
+    Returns:
+        str: The path to the folder where results should be saved.
+    """
+    from auto_round.context.compress import CompressContext
+    from auto_round.context.model import ModelContext
+
+    compress_context = CompressContext.get_context()
+    model_context = ModelContext.get_context()
+
+    # Replace special characters to make the folder name filesystem-safe
+    sanitized_format = format.get_backend_name().replace(":", "-").replace("_", "-")
+
+    formats = compress_context.formats
+    # Use a subfolder only if there are multiple formats
+    if len(formats) > 1:
+        return (
+            os.path.join(compress_context.output_dir, sanitized_format, "transformer")
+            if compress_context.is_immediate_saving
+            else os.path.join(compress_context.output_dir, sanitized_format, "transformer")
+        )
+
+    # if use is_immediate_saving, we need to save model in self.output_dir/transformer folder
+    return (
+        os.path.join(compress_context.output_dir, "transformer")
+        if compress_context.is_immediate_saving
+        else compress_context.output_dir
+    )
+
+
+def _get_save_folder_name(format, *args, **kwargs) -> str:
+    """Generates the save folder name based on the provided format string.
+
+    If there are multiple formats to handle, the function creates a subfolder
+    named after the format string with special characters replaced. If there's
+    only one format, it returns the original output directory directly.
+
+    Args:
+        format_str (str): The format identifier (e.g., 'gguf:q2_k_s').
+
+    Returns:
+        str: The path to the folder where results should be saved.
+    """
+    from auto_round.context.compress import CompressContext
+    from auto_round.context.model import ModelContext
+
+    compress_context = CompressContext.get_context()
+    model_context = ModelContext.get_context()
+    if model_context.is_diffusion:
+        return _get_diffusion_save_folder_name(format)
+    # Replace special characters to make the folder name filesystem-safe
+    sanitized_format = format.get_backend_name().replace(":", "-").replace("_", "-")
+
+    # Use a subfolder only if there are multiple formats
+    if len(compress_context.formats) > 1:
+        return os.path.join(compress_context.output_dir, sanitized_format)
+
+    return compress_context.output_dir
+
+
+def immediate_pack(name: str, layer_config: dict):
+    from auto_round.context.compress import CompressContext
+    from auto_round.context.model import ModelContext
+
+    compress_context = CompressContext.get_context()
+    model_context = ModelContext.get_context()
+
+    if not compress_context.is_immediate_packing:
+        return
+    compress_context.formats[0].immediate_pack(
+        name=name,
+        model=model_context.model,
+        device=device_manager.device,
+        output_dir=_get_save_folder_name(compress_context.formats[0]),
+        layer_config=layer_config,
+        tokenizer=model_context.tokenizer,
+        mllm=model_context.is_mllm,
+        processor=getattr(model_context, "processor", None),
+        image_processor=getattr(model_context, "image_processor", None),
+        quant_nontext_module=getattr(model_context, "quant_nontext_module", False),
+    )

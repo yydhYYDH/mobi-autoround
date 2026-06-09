@@ -24,15 +24,44 @@ import torch
 
 
 def get_marlin_layer():  ##use an ugly wrapper to  import gptqmodel on demand
+
+    # When loaded via the "meta" device, `gptqmodel==6.0.3` raises an error (since the internal
+    # loading process within the `transformers` library defaults to the "meta" device mode).
+    # Therefore, it is necessary to first switch to the CPU to bypass this error, and then
+    # switch back to the original data type once the loading process is complete.
+    with torch.device("cpu"):
+        import gptqmodel
+
+    from packaging.version import Version
+
+    NEW_VERSION = False
+    if Version(gptqmodel.__version__) >= Version("5.0.0"):
+        NEW_VERSION = True
+    NEW_VERSION_6_0 = False
+    if Version(gptqmodel.__version__) >= Version("6.0.0"):
+        NEW_VERSION_6_0 = True
+    NEW_VERSION_7_0 = False
+    if Version(gptqmodel.__version__) >= Version("7.0.0"):
+        NEW_VERSION_7_0 = True
+
     from gptqmodel.models._const import DEVICE, PLATFORM  # pylint: disable=E0401
     from gptqmodel.nn_modules.qlinear import BaseQuantLinear  # pylint: disable=E0401
     from gptqmodel.utils.backend import BACKEND  # pylint: disable=E0401
 
+    if NEW_VERSION:
+        try:
+            from gptqmodel.utils.marlin_scalar_type import scalar_types  # pylint: disable=E0401
+        except ImportError as e:
+            NEW_VERSION = False
+
     marlin_import_exception = None
-    try:
-        import gptqmodel_marlin_kernels  # pylint: disable=E0401
-    except ImportError as e:
-        marlin_import_exception = e
+    if NEW_VERSION_7_0:
+        import gptqmodel.utils.marlin as gptqmodel_marlin_kernels  # pylint: disable=E0401
+    else:
+        try:
+            import gptqmodel_marlin_kernels  # pylint: disable=E0401
+        except ImportError as e:
+            marlin_import_exception = e
 
     from auto_round.utils import logger
 
@@ -73,6 +102,12 @@ def get_marlin_layer():  ##use an ugly wrapper to  import gptqmodel on demand
         max_workspace_size = (output_size_per_partition // GPTQ_MARLIN_MIN_THREAD_N) * GPTQ_MARLIN_MAX_PARALLEL
 
         return torch.zeros(max_workspace_size, dtype=torch.int, device=device, requires_grad=False)
+
+    def marlin_make_workspace_new(device: torch.device, max_blocks_per_sm: int = 1) -> torch.Tensor:
+        # In the new marlin kernel, we use the num of threadblocks as workspace
+        # size. The num of threadblocks is sms_count * max_blocks_per_sm.
+        sms = torch.cuda.get_device_properties(device).multi_processor_count
+        return torch.zeros(sms * max_blocks_per_sm, dtype=torch.int, device=device, requires_grad=False)
 
     def marlin_sort_g_idx(g_idx: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         g_idx_sort_indices = torch.argsort(g_idx).to(torch.int)
@@ -118,6 +153,7 @@ def get_marlin_layer():  ##use an ugly wrapper to  import gptqmodel on demand
         g_idx: torch.Tensor,
         g_idx_sort_indices: torch.Tensor,
         workspace: torch.Tensor,
+        wtype,
         num_bits: int,
         output_size_per_partition: int,
         input_size_per_partition: int,
@@ -129,22 +165,44 @@ def get_marlin_layer():  ##use an ugly wrapper to  import gptqmodel on demand
         reshaped_x = input.reshape(-1, input.shape[-1])
         out_shape = input.shape[:-1] + (output_size_per_partition,)
 
-        output = gptqmodel_marlin_kernels.gptq_marlin_gemm(
-            reshaped_x,
-            weight,
-            weight_scale,
-            weight_zp,
-            g_idx,
-            g_idx_sort_indices,
-            workspace,
-            num_bits,
-            reshaped_x.shape[0],
-            output_size_per_partition,
-            input_size_per_partition,
-            is_k_full,
-            False,
-            fp32,  # <- True: enable fp32 reduce for higher accuracy, False: fp16
-        )
+        if not NEW_VERSION:
+            output = gptqmodel_marlin_kernels.gptq_marlin_gemm(
+                reshaped_x,
+                weight,
+                weight_scale,
+                weight_zp,
+                g_idx,
+                g_idx_sort_indices,
+                workspace,
+                num_bits,
+                reshaped_x.shape[0],
+                output_size_per_partition,
+                input_size_per_partition,
+                is_k_full,
+                False,
+                fp32,  # <- True: enable fp32 reduce for higher accuracy, False: fp16
+            )
+        else:
+            output = gptqmodel_marlin_kernels.gptq_marlin_gemm(
+                reshaped_x,
+                None,
+                weight,
+                None,
+                weight_scale,
+                None,
+                weight_zp,
+                g_idx,
+                g_idx_sort_indices,
+                workspace,
+                wtype if NEW_VERSION_7_0 else wtype.id,
+                reshaped_x.shape[0],
+                output_size_per_partition,
+                input_size_per_partition,
+                is_k_full,
+                False,
+                fp32,  # <- True: enable fp32 reduce for higher accuracy, False: fp16
+                False,
+            )
 
         if bias is not None:
             output.add_(bias)  # In-place add
@@ -170,6 +228,12 @@ def get_marlin_layer():  ##use an ugly wrapper to  import gptqmodel on demand
 
         # for transformers/optimum tests compat
         QUANT_TYPE = "marlin"
+
+        if NEW_VERSION:
+            TYPE_MAP = {
+                (4, True): scalar_types.uint4b8,
+                (8, True): scalar_types.uint8b128,
+            }
 
         def __init__(
             self,
@@ -197,20 +261,59 @@ def get_marlin_layer():  ##use an ugly wrapper to  import gptqmodel on demand
                 # (since we have only one group per output channel)
                 desc_act = False
 
-            super().__init__(
-                bits=bits,
-                group_size=group_size,
-                sym=sym,
-                desc_act=desc_act,
-                in_features=in_features,
-                out_features=out_features,
-                bias=bias,
-                pack_dtype=pack_dtype,
-                backend=kwargs.pop("backend", BACKEND.MARLIN),
-                adapter=None,
-                register_buffers=False,
-                **kwargs,
-            )
+            backend = kwargs.pop("backend", BACKEND.MARLIN)
+            if NEW_VERSION_6_0:
+                # gptqmodel >= 6.0.0: BaseQuantLinear no longer accepts group_size/sym/desc_act/pack_dtype
+                # directly; they must be passed via validate_kwargs. Attributes are also set manually.
+                super().__init__(
+                    bits=bits,
+                    in_features=in_features,
+                    out_features=out_features,
+                    bias=bias,
+                    backend=backend,
+                    adapter=None,
+                    register_buffers=False,
+                    validate_kwargs={
+                        "group_size": group_size,
+                        "desc_act": desc_act,
+                        "sym": sym,
+                        "pack_dtype": pack_dtype,
+                    },
+                    **kwargs,
+                )
+                # Set attributes that intermediate classes (PackedQuantLinear /
+                # GPTQQuantLinear) would have set in the old API.
+                self.pack_dtype = pack_dtype
+                if pack_dtype == torch.int8:
+                    self.pack_dtype_bits = 8
+                elif pack_dtype == torch.int16:
+                    self.pack_dtype_bits = 16
+                elif pack_dtype == torch.int32:
+                    self.pack_dtype_bits = 32
+                elif pack_dtype == torch.int64:
+                    self.pack_dtype_bits = 64
+                else:
+                    raise ValueError(f"Unsupported pack_dtype: {pack_dtype}")
+                self.pack_factor = self.pack_dtype_bits // bits
+                self.group_size = group_size if group_size != -1 else in_features
+                self.requested_group_size = group_size
+                self.desc_act = desc_act
+                self.sym = sym
+            else:
+                super().__init__(
+                    bits=bits,
+                    group_size=group_size,
+                    sym=sym,
+                    desc_act=desc_act,
+                    in_features=in_features,
+                    out_features=out_features,
+                    bias=bias,
+                    pack_dtype=pack_dtype,
+                    backend=backend,
+                    adapter=None,
+                    register_buffers=False,
+                    **kwargs,
+                )
 
             # toggle fp32 mode depending on MARLIN or MARLIN_FP16 backend
             self.fp32 = True if self.backend in [BACKEND.MARLIN, BACKEND.AUTO] else False
@@ -330,6 +433,12 @@ def get_marlin_layer():  ##use an ugly wrapper to  import gptqmodel on demand
             if kwargs.get("name") is not None and kwargs.get("lm_head_name") is not None:
                 self.is_lm_head = kwargs["name"] == kwargs["lm_head_name"]
 
+            if NEW_VERSION:
+                self._gptq_marlin_repack = self._gptq_marlin_repack_new_version
+                self.weight_type = self.TYPE_MAP[(self.bits, sym)]
+            else:
+                self._gptq_marlin_repack = self._gptq_marlin_repack_old_version
+                self.weight_type = None
             # auto-optimize on post init
             # self.optimize()
 
@@ -347,10 +456,30 @@ def get_marlin_layer():  ##use an ugly wrapper to  import gptqmodel on demand
         def verify_supports_params(cls):
             return
 
+        def _gptq_marlin_repack_old_version(self, g_idx_sort_indices):
+            marlin_qweight = gptqmodel_marlin_kernels.gptq_marlin_repack(
+                self.qweight,
+                g_idx_sort_indices,
+                self.in_features,
+                self.out_features,
+                self.bits,
+                self.pack_dtype_bits,
+            )
+            return marlin_qweight
+
+        def _gptq_marlin_repack_new_version(self, g_idx_sort_indices):
+            marlin_qweight = gptqmodel_marlin_kernels.gptq_marlin_repack(
+                self.qweight, g_idx_sort_indices, self.in_features, self.out_features, self.bits
+            )
+            return marlin_qweight
+
         def post_init(self):
             device = self.qweight.device
             # Allocate marlin workspace
-            self.workspace = marlin_make_workspace(self.out_features, device)
+            if NEW_VERSION:
+                self.workspace = marlin_make_workspace_new(device)
+            else:
+                self.workspace = marlin_make_workspace(self.out_features, device)
 
             # Handle sorting for activation reordering if needed.
 
@@ -361,9 +490,7 @@ def get_marlin_layer():  ##use an ugly wrapper to  import gptqmodel on demand
             # self.zp = marlin_make_empty_g_idx(device)
 
             # Repack weights from autogptq format to marlin format.
-            marlin_qweight = gptqmodel_marlin_kernels.gptq_marlin_repack(
-                self.qweight, g_idx_sort_indices, self.in_features, self.out_features, self.bits, self.pack_dtype_bits
-            )
+            marlin_qweight = self._gptq_marlin_repack(g_idx_sort_indices)
             replace_tensor(self, "qweight", marlin_qweight)
 
             # Permute scales from autogptq format to marlin format.
@@ -402,6 +529,7 @@ def get_marlin_layer():  ##use an ugly wrapper to  import gptqmodel on demand
                 g_idx=g_idx,
                 g_idx_sort_indices=g_idx_sort_indices,
                 workspace=self.workspace,
+                wtype=self.weight_type,
                 num_bits=self.bits,
                 output_size_per_partition=self.out_features,
                 input_size_per_partition=self.in_features,

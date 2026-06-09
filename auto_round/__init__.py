@@ -18,19 +18,8 @@ from auto_round.autoround import AutoRoundLLM, AutoRoundMLLM, AutoRoundAdam, Aut
 from auto_round.schemes import QuantizationScheme
 from auto_round.auto_scheme import AutoScheme
 from auto_round.utils import LazyImport
+from auto_round.utils import monkey_patch
 
-
-def __getattr__(name):
-    if name == "AutoHfQuantizer":
-        from auto_round.inference.auto_quantizer import AutoHfQuantizer
-
-        return AutoHfQuantizer
-    if name == "AutoRoundConfig":
-        from auto_round.inference.auto_quantizer import AutoRoundConfig
-
-        return AutoRoundConfig
-
-    raise AttributeError(f"auto-round has no attribute '{name}'")
-
+monkey_patch()
 
 from .version import __version__

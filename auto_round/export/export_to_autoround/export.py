@@ -12,16 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
 import copy
+import functools
 import inspect
 import json
 import os
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import fields
 from enum import Enum
+from typing import Callable, Union
 
-import threadpoolctl as tctl
 import torch
 import torch.nn as nn
 import transformers
@@ -29,7 +28,15 @@ from tqdm import tqdm
 
 from auto_round.compressors.utils import is_mx_fp, is_nv_fp, is_standard_fp
 from auto_round.export.export_to_autoround.utils import check_neq_config
-from auto_round.export.utils import filter_quantization_config, get_autogptq_packing_qlinear, save_model
+from auto_round.export.utils import (
+    filter_quantization_config,
+    get_autogptq_packing_qlinear,
+    is_immediate_saving_mode,
+    release_layer_safely,
+    resolve_pipeline_export_layout,
+    save_model,
+)
+from auto_round.formats import AutoRoundExportFormat
 from auto_round.logger import logger
 from auto_round.schemes import QuantizationScheme
 from auto_round.utils import (
@@ -43,16 +50,6 @@ from auto_round.utils import (
     to_standard_regex,
     unsupported_meta_device,
 )
-
-
-class AutoRoundFormat(str, Enum):
-    # Weight: FP8, per-channel, may be extended to per-tensor in future
-    # Activation: FP8, per-tensor
-    FP8_STATIC = "fp8_static"
-    MXFP8 = "mxfp8"
-    MXFP4 = "mxfp4"
-    NVFP4 = "nvfp4"
-    FP8 = "fp8"
 
 
 def dynamic_import_quant_linear_for_packing(backend, bits, group_size, sym, act_bits=16):
@@ -82,7 +79,7 @@ def dynamic_import_quant_linear_for_packing(backend, bits, group_size, sym, act_
     elif "gptqmodel" in backend:
         from auto_round_extension.torch.qlinear_torch import QuantLinear
 
-        return QuantLinear
+        return functools.partial(QuantLinear, g_idx=True)
     elif "auto_round" in backend and "gptq" in backend and "gptqmodel" not in backend:
         from auto_round_extension.torch.qlinear_torch_zp import QuantLinear
 
@@ -159,24 +156,6 @@ def pack_layer(layer_name, model, backend, device=None):
     Returns:
         None: The function modifies the model in place.
     """
-    if is_nv_fp(backend) or is_mx_fp(backend):
-        from auto_round.export.export_to_autoround.export_to_nvfp_mxfp import pack_layer
-
-        return pack_layer(layer_name, model, backend, device)
-
-    if (
-        backend == f"auto_round:{AutoRoundFormat.FP8.value}"
-        or backend == f"auto_round:{AutoRoundFormat.FP8_STATIC.value}"
-    ):
-        from auto_round.export.export_to_autoround.export_to_fp8 import pack_layer
-
-        return pack_layer(layer_name, model, backend, device)
-
-    if backend == "auto_round:llm_compressor":
-        from auto_round.export.export_to_llmcompressor.export_to_static_fp import pack_layer
-
-        return pack_layer(layer_name, model, backend, device)
-
     layer = get_module(model, layer_name)
     if hasattr(layer, "orig_layer"):
         layer = layer.orig_layer
@@ -211,52 +190,53 @@ def pack_layer(layer_name, model, backend, device=None):
         out_features = layer.weight.shape[1]
     bias = layer.bias is not None
 
-    if "awq" not in backend:
-        new_layer = QuantLinear(  ##pylint: disable=E1123
-            bits, group_size, in_features, out_features, bias=bias, weight_dtype=layer.weight.dtype
-        )
-        new_layer.device = orig_device
-        set_module(model, layer_name, new_layer)
-        qlayer = new_layer
-        import auto_round_extension.torch.qlinear_torch
+    new_layer = QuantLinear(  ##pylint: disable=E1123
+        bits, group_size, in_features, out_features, bias=bias, weight_dtype=layer.weight.dtype
+    )
+    new_layer.device = orig_device
+    set_module(model, layer_name, new_layer)
+    qlayer = new_layer
+    import auto_round_extension.torch.qlinear_torch
 
-        if (
-            sym
-            and isinstance(zp, torch.Tensor)
-            and isinstance(QuantLinear, (auto_round_extension.torch.qlinear_torch.QuantLinear))
-        ):
-            zp = int(zp.flatten()[0])
+    if (
+        sym
+        and isinstance(zp, torch.Tensor)
+        and isinstance(QuantLinear, (auto_round_extension.torch.qlinear_torch.QuantLinear))
+    ):
+        zp = int(zp.flatten()[0])
 
-        qlayer.to("cpu")
-        # Force to float32 to be compatible with torch 2.0
-        sig = inspect.signature(qlayer.pack)
-        param_count = len(sig.parameters)
-        if param_count == 2:
-            qlayer.pack(layer, scale, device=device)
-        else:
-            qlayer.pack(layer, scale, zp, None, device=device)
-        qlayer.to(orig_device)
+    qlayer.to("cpu")
+    # Force to float32 to be compatible with torch 2.0
+    sig = inspect.signature(qlayer.pack)
+    param_count = len(sig.parameters)
+    if param_count == 2:
+        qlayer.pack(layer, scale, device=device)
     else:
-        scale = scale.to(torch.float32).t().contiguous()
-        if isinstance(zp, torch.Tensor):
-            zp = zp.to(torch.float32).t().contiguous()
-            if sym:
-                zp = int(zp.flatten()[0])
+        qlayer.pack(layer, scale, zp, None, device=device)
+    qlayer.to(orig_device)
 
-        if bits != 4:
-            logger.error("AutoAWQ format only supports 4-bits quantization.")
-        qlayer = QuantLinear.from_linear(
-            linear=layer, w_bit=bits, group_size=group_size, init_only=False, scales=scale, zeros=zp, device=device
-        )
-        qlayer.to(orig_device)
-        set_module(model, layer_name, qlayer)
-    if hasattr(layer, "weight"):
-        layer.weight = None
-    if hasattr(layer, "bias"):
-        layer.bias = None
+    # Inject rotation buffers right after packing so that
+    # ShardWriter.save_module() captures them before offloading to meta.
+    if hasattr(model, "_rotation_config"):
+        from auto_round.algorithms.transforms import inject_rotation_buffers_on_layer
+
+        inject_rotation_buffers_on_layer(layer_name, qlayer, model)
+
+    # Note: release weight and bias explicitly, in case they are referenced elsewhere
+    release_layer_safely(layer)
 
 
-def save_quantized_as_autoround(output_dir, inplace=True, backend="auto_round:exllamav2", **kwargs):
+def save_quantized_as_autoround(
+    output_dir: str,
+    model: torch.nn.Module,
+    tokenizer: Callable = None,
+    layer_config: dict = None,
+    inplace=True,
+    backend="auto_round:exllamav2",
+    device: Union[str, torch.device] = "cpu",
+    serialization_dict: dict = None,
+    **kwargs,
+):
     """
     Saves a quantized model in the auto-round format.
 
@@ -278,51 +258,35 @@ def save_quantized_as_autoround(output_dir, inplace=True, backend="auto_round:ex
     Raises:
         ValueError: If the backend is not supported.
     """
-    data_type = kwargs.get("data_type", None)
-    if is_nv_fp(data_type) or is_mx_fp(data_type):  ## detect nvfp & mxfp first
-        from auto_round.export.export_to_autoround.export_to_nvfp_mxfp import save_quantized_as_fp
-
-        return save_quantized_as_fp(output_dir, inplace=inplace, backend="auto_round:llm_compressor", **kwargs)
-
-    if backend == "auto_round:llm_compressor":
-        from auto_round.export.export_to_llmcompressor.export_to_static_fp import save_quantized_as_static_fp
-
-        return save_quantized_as_static_fp(output_dir, inplace=inplace, backend="auto_round:llm_compressor", **kwargs)
-
-    if kwargs.get("data_type", "int") == "fp" and kwargs.get("bits", 16) == 8 and kwargs.get("act_bits", 16) >= 16:
-        from auto_round.export.export_to_autoround.export_to_fp8 import save_quantized_as_autoround
-
-        return save_quantized_as_autoround(output_dir, inplace=inplace, backend="auto_round", **kwargs)
-
     # IF using sym, we change to gptq sym kernel to avoid compiling from auto_round source
     if (
-        (kwargs.get("sym") is None or kwargs.get("sym"))
+        (serialization_dict.get("sym") is None or serialization_dict.get("sym"))
         and ("gptq" not in backend and "awq" not in backend)
-        and (AutoRoundFormat.FP8_STATIC.value not in backend)
+        and (AutoRoundExportFormat.FP8_STATIC.value not in backend)
     ):
         backend = backend.replace("auto_round", "auto_round:auto_gptq")
 
-    model = kwargs["model"]
     safe_serialization = True if "safe_serialization" not in kwargs.keys() else kwargs["safe_serialization"]
     if not inplace:
         model = copy.deepcopy(model.to("cpu"))
 
-    layer_config = kwargs["layer_config"]
-    quantization_config = kwargs["serialization_dict"]
+    quantization_config = serialization_dict
     quantization_config["block_name_to_quantize"] = quantization_config.pop("to_quant_block_names", None)
     quantization_config["quant_method"] = "auto-round"
     quantization_config["packing_format"] = backend
-    device = kwargs.get("device", None)
-    tokenizer = kwargs.get("tokenizer", None)
+
     processor = kwargs.get("processor", None)
     image_processor = kwargs.get("image_processor", None)
+
     extra_config = {}
     block_name_to_quantize = quantization_config["block_name_to_quantize"]
     if isinstance(block_name_to_quantize, str):
-        block_name_to_quantize = block_name_to_quantize.split(",")
+        block_name_to_quantize = [name.strip() for name in block_name_to_quantize.split(",")]
     elif isinstance(block_name_to_quantize, list):
-        for i in range(len(block_name_to_quantize)):
-            block_name_to_quantize[i] = os.path.commonprefix(block_name_to_quantize[i]).rstrip(".")
+        block_name_to_quantize = [
+            os.path.commonprefix(item).rstrip(".") if isinstance(item, list) else item
+            for item in block_name_to_quantize
+        ]
 
     scheme_keys = [f.name for f in fields(QuantizationScheme)]
     for layer_name, cfg in layer_config.items():
@@ -331,39 +295,42 @@ def save_quantized_as_autoround(output_dir, inplace=True, backend="auto_round:ex
         elif cfg["in_blocks"] or (
             block_name_to_quantize is not None and check_start_with_block_name(layer_name, block_name_to_quantize)
         ):
-            neq_keys = check_neq_config(cfg, **{k: quantization_config[k] for k in scheme_keys})
+            neq_keys = check_neq_config(cfg, **{k: quantization_config.get(k) for k in scheme_keys})
             if len(neq_keys) > 0:
                 extra_config[layer_name] = {}
-                for key in scheme_keys:
-                    if cfg[key] is not None:
+                for key in neq_keys:
+                    if cfg.get(key) is not None:
                         extra_config[layer_name][key] = cfg[key]
 
     regex_config = quantization_config.pop("regex_config")
     if regex_config is not None:
-        for name in regex_config.keys():
+        for name, cfg in regex_config.items():
             regex_name = to_standard_regex(name)
-            extra_config[regex_name] = {**{k: regex_config[name][k] for k in scheme_keys}}
+            neq_keys = check_neq_config(cfg, **{k: quantization_config.get(k) for k in scheme_keys})
+            if len(neq_keys) > 0:
+                extra_config[regex_name] = {}
+                for key in neq_keys:
+                    if cfg.get(key) is not None:
+                        extra_config[regex_name][key] = cfg[key]
 
     if len(extra_config) > 0:
         quantization_config["extra_config"] = extra_config
 
     names = list(layer_config.keys())
-    max_workers = 1
-    if not torch.cuda.is_available() and not torch.xpu.is_available():
-        max_workers = 2  ## 2 with cuda packing will cause hang occasionally
     if not unsupported_meta_device(model):
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            with tqdm(total=len(names), leave=True) as pbar:
-
-                def wrapper(name):
-                    pbar.set_description(f"packing {name}")
-                    with tctl.threadpool_limits(limits=1):
-                        pack_layer(name, model, backend, device)
-                    pbar.update(1)
-
-                for _ in executor.map(wrapper, names):
-                    pass
+        for name in tqdm(names, desc="packing", leave=True):
+            pack_layer(name, model, backend, device)
     filter_quantization_config(quantization_config)
+
+    # Inject rotation buffers into QuantLinear modules (if applicable).
+    # For shard-based saving the buffers are already injected per-layer in
+    # pack_layer(); this call handles the non-shard path where modules are
+    # still alive on a real device.
+    if hasattr(model, "_rotation_config"):
+        from auto_round.algorithms.transforms import inject_rotation_buffers_bulk
+
+        inject_rotation_buffers_bulk(model, quantization_config)
+
     if hasattr(model, "config"):
         model.config.quantization_config = quantization_config
     if output_dir is None:
@@ -372,21 +339,35 @@ def save_quantized_as_autoround(output_dir, inplace=True, backend="auto_round:ex
     if output_dir is None:
         model.tokenizer = tokenizer
         return model
-    if os.path.exists(output_dir):
+    immediate_saving = is_immediate_saving_mode(model, serialization_dict)
+    if os.path.exists(output_dir) and not immediate_saving:
         logger.warning(f"{output_dir} already exists, this may cause model conflict")
+    model_output_dir = output_dir
+    processor_output_dir = output_dir
+    if output_dir:
+        model_output_dir, processor_output_dir, _ = resolve_pipeline_export_layout(model, output_dir)
+
     if tokenizer is not None and hasattr(tokenizer, "save_pretrained"):
-        tokenizer.save_pretrained(output_dir)
+        tokenizer.save_pretrained(processor_output_dir)
 
     if processor is not None:
-        processor.save_pretrained(output_dir)
+        processor.save_pretrained(processor_output_dir)
     if image_processor is not None:
-        image_processor.save_pretrained(output_dir)
+        image_processor.save_pretrained(processor_output_dir)
     if quantization_config.get("act_bits", 16) <= 8:
         dtype = torch.bfloat16
     elif "awq" in quantization_config.get("packing_format", "auto_round:auto_gptq"):
-        dtype = torch.float16  ## awq kernel only supports float16 on cuda
+        dtype = torch.float16  ## awq vllm kernel only supports float16 on cuda
     else:
         dtype = None
-    save_model(model, output_dir, safe_serialization=safe_serialization, dtype=dtype)
+    save_model(
+        model, model_output_dir, safe_serialization=safe_serialization, dtype=dtype, immediate_saving=immediate_saving
+    )
+
+    # Save rotation config to config.json for load-time reconstruction
+    if hasattr(model, "_rotation_config"):
+        from auto_round.algorithms.transforms import save_rotation_config
+
+        save_rotation_config(model, model_output_dir)
 
     return model

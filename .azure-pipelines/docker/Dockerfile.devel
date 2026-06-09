@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
 ARG UBUNTU_VER=24.04
 FROM ubuntu:${UBUNTU_VER}
 
@@ -43,10 +44,10 @@ USER hostuser
 ENV PATH="/home/hostuser/.venv/bin:$PATH"
 ENV VIRTUAL_ENV="/home/hostuser/.venv"
 ENV UV_NO_PROGRESS=1 \
-    UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy
 
 RUN uv venv --python=3.12 /home/hostuser/.venv
 RUN which python && python --version
+RUN uv pip install torch==2.12.0 torchvision==0.27.0 --extra-index-url https://download.pytorch.org/whl/cpu
 
 WORKDIR /home/hostuser

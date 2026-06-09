@@ -12,28 +12,33 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import argparse
-import os
 import sys
 
+import torch
+
 from auto_round.auto_scheme import AutoScheme
-from auto_round.compressors import BaseCompressor
-from auto_round.eval.eval_cli import EvalArgumentParser, _eval_init, eval, eval_task_by_task
-from auto_round.schemes import PRESET_SCHEMES
+from auto_round.compressors.base import BaseCompressor
+from auto_round.eval.eval_cli import EvalArgumentParser, eval, eval_task_by_task
+from auto_round.eval.evaluation import run_model_evaluation
+from auto_round.schemes import PRESET_SCHEMES, preset_name_to_scheme
 from auto_round.utils import (
     clear_memory,
     get_device_and_parallelism,
     get_model_dtype,
+    parse_layer_config_arg,
 )
 
 RECIPES = {
     "default": {"batch_size": 8, "iters": 200, "seqlen": 2048, "nsamples": 128, "lr": None},
     "best": {"batch_size": 8, "iters": 1000, "seqlen": 2048, "nsamples": 512, "lr": None},
     "light": {"batch_size": 8, "iters": 50, "seqlen": 2048, "nsamples": 128, "lr": 5e-3},
-    "fast": {"batch_size": 4, "iters": 200, "seqlen": 512, "nsamples": 128, "lr": None},
+    "rtn": {"batch_size": 8, "iters": 0, "seqlen": 2048, "nsamples": 1, "lr": None, "disable_opt_rtn": True},
+    "opt_rtn": {"batch_size": 8, "iters": 0, "seqlen": 2048, "nsamples": 128, "lr": None, "disable_opt_rtn": False},
 }
 
 
 class BasicArgumentParser(argparse.ArgumentParser):
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.add_argument(
@@ -68,6 +73,16 @@ class BasicArgumentParser(argparse.ArgumentParser):
             "W4A16: 4-bit weights with 16-bit activations (default). "
             "Other options include W2A16, W3A16, W8A16, W8A8 for different bit widths, "
             "and MXFP4/MXFP8/NVFP4 for different data type.",
+        )
+        basic.add_argument(
+            "--algorithm",
+            default=None,
+            type=str.lower,
+            choices=["auto_round", "rtn", "awq"],
+            help="Quantization algorithm to use. "
+            "auto_round: SignSGD-based optimization (default when iters > 0). "
+            "rtn: Round-to-nearest (default when iters == 0). "
+            "awq: Activation-Aware Weight Quantization (AWQ smoothing + RTN).",
         )
         basic.add_argument(
             "--batch_size",
@@ -136,10 +151,27 @@ class BasicArgumentParser(argparse.ArgumentParser):
             "Useful when working with large models that don't fit in GPU memory.",
         )
         basic.add_argument(
+            "--low_cpu_mem_usage",
+            action="store_true",
+            help=(
+                "Deprecated: low CPU memory mode is enabled by default. "
+                "This flag is kept only for backward compatibility and has no effect "
+                "beyond explicitly re-enabling the default behavior."
+            ),
+        )
+        basic.add_argument(
+            "--disable_low_cpu_mem_usage",
+            action="store_true",
+            help=("Disable low CPU memory mode. " "Use this flag to turn off the default low CPU memory behavior."),
+        )
+        basic.add_argument(
             "--format",
+            "--formats",
             default="auto_round",
             type=str,
-            help="Output format for the quantized model." "'auto_round' is the recommended format",
+            help="Output format for the quantized model."
+            "'auto_round' is the recommended format"
+            "use command `auto_round list format` to show all supported formats with support scheme.",
         )
         basic.add_argument(
             "--output_dir",
@@ -155,7 +187,12 @@ class BasicArgumentParser(argparse.ArgumentParser):
         basic.add_argument(
             "--enable_torch_compile", action="store_true", help="Enable PyTorch compilation for faster execution. "
         )
-
+        basic.add_argument(
+            "--disable_trust_remote_code",
+            action="store_true",
+            help="Disable trusting remote code when loading models. "
+            "Use for security if you don't trust the model source.",
+        )
         tuning = self.add_argument_group("Tuning Arguments")
         tuning.add_argument(
             "--ignore_scale_zp_bits",
@@ -249,17 +286,68 @@ class BasicArgumentParser(argparse.ArgumentParser):
             action="store_true",
             help="Enable PyTorch deterministic algorithms for reproducible results. ",
         )
-        tuning.add_argument(
+        group_opt_rtn = tuning.add_mutually_exclusive_group()
+        group_opt_rtn.add_argument(
             "--disable_opt_rtn",
-            action="store_true",
+            action="store_const",
+            const=True,
+            dest="disable_opt_rtn",
+            default=None,
             help="Disable optimization for RTN (Round-To-Nearest) mode when iters=0. "
             "RTN is fast but less accurate; keeping optimization enabled is recommended.",
+        )
+        group_opt_rtn.add_argument(
+            "--enable_opt_rtn",
+            action="store_const",
+            const=False,
+            dest="disable_opt_rtn",
+            help="Enable optimization for RTN mode when iters=0.",
+        )
+        group_model_free = tuning.add_mutually_exclusive_group()
+        group_model_free.add_argument(
+            "--model_free",
+            action="store_true",
+            help="Force model-free quantization mode. "
+            "Downloads and quantizes safetensors files directly using RTN, "
+            "without loading the full model into memory. "
+            "Only supports auto_round output format.",
+        )
+        group_model_free.add_argument(
+            "--disable_model_free",
+            action="store_true",
+            help="Disable the automatic model-free routing that activates when "
+            "--iters 0 --disable_opt_rtn is combined with a supported INT WOQ scheme. "
+            "Use this to force the regular AutoRound flow.",
+        )
+
+        awq_group = self.add_argument_group("AWQ Arguments")
+        awq_group.add_argument(
+            "--duo_scaling",
+            default=True,
+            type=lambda s: "both" if s.lower() == "both" else s.lower() in ("true", "1", "yes"),
+            help="Whether to use both activations and weights for AWQ scaling. "
+            "Options: true/false/'both'. 'both' searches both modes and picks the best. "
+            "(default: True).",
+        )
+        awq_group.add_argument(
+            "--n_grid",
+            default=20,
+            type=int,
+            help="Number of grid points for AWQ scaling ratio search (default: 20).",
         )
 
         scheme = self.add_argument_group("Scheme Arguments")
         scheme.add_argument("--bits", default=None, type=int, help="Number of bits for weight quantization. ")
-        scheme.add_argument("--group_size", default=None, type=int, help="Group size for weight quantization.")
+        scheme.add_argument(
+            "--group_size",
+            default=None,
+            type=lambda s: int(s) if s.lstrip("-").isdigit() else tuple([int(x.strip()) for x in s.split(",")]),
+            help="Group size for weight quantization.",
+        )
         scheme.add_argument("--asym", action="store_true", help="Use asymmetric quantization instead of symmetric.")
+        scheme.add_argument(
+            "--act_asym", action="store_true", help="Use asymmetric quantization for activation instead of symmetric."
+        )
         scheme.add_argument(
             "--data_type",
             "--dtype",
@@ -286,28 +374,34 @@ class BasicArgumentParser(argparse.ArgumentParser):
             "--disable_act_dynamic", action="store_true", help="Use static instead of dynamic activation quantization. "
         )
         scheme.add_argument(
+            "--layer_config",
+            default=None,
+            type=str,
+            help="Per-layer quantization overrides. Accepts either a path to a JSON file "
+            "or an inline JSON string. Keys are regex patterns matched against full layer names; "
+            "values are scheme preset names such as 'W8A8' or dicts with quantization fields "
+            "(bits, group_size, sym, data_type, act_bits, ...).",
+        )
+        scheme.add_argument(
+            "--shared_layers",
+            type=str,
+            nargs="+",
+            action="append",
+            default=None,
+            help="[mix-precision] ensure that listed layers are using same data type for quantization",
+        )
+        scheme.add_argument(
             "--quant_lm_head",
             action="store_true",
             help="Quantize the lm_head. " "Usually kept in higher precision for better output quality.",
         )
         scheme.add_argument(
+            "--ignore_layers",
             "--fp_layers",
             default="",
             type=str,
             help="List of layer names to keep in original precision (not quantized). "
             "Useful for preserving critical layers. Separate multiple names with commas.",
-        )
-        scheme.add_argument(
-            "--layer_config",
-            default=None,
-            type=str,
-            help="Per-layer quantization overrides. Accepts either a path to a JSON file "
-            "or an inline JSON string. Keys are regex patterns (matched with re.search against "
-            "full layer names); values are scheme preset names (e.g. 'W8A8') or dicts with "
-            "quantization fields (bits, group_size, sym, data_type, act_bits, ...). "
-            "Example JSON: "
-            '{"model\\\\.visual\\\\.blocks\\\\..*": {"bits": 8, "group_size": -1, '
-            '"act_bits": 8, "act_sym": true, "act_dynamic": true, "act_data_type": "int"}}',
         )
         scheme.add_argument(
             "--static_kv_dtype",
@@ -324,6 +418,13 @@ class BasicArgumentParser(argparse.ArgumentParser):
             choices=["fp8", "float8_e4m3fn"],
             help="Data type for static quantize attention. ",
         )
+        scheme.add_argument(
+            "--rotation_type",
+            default=None,
+            type=str,
+            choices=["hadamard", "random_hadamard"],
+            help="Research feature: applies a rotation (e.g., Hadamard) to reduce activation/weight outliers",
+        )
         gguf = self.add_argument_group("Double Quant Arguments")
         gguf.add_argument(
             "--super_group_size", default=None, type=int, help="Super group size for double quantization."
@@ -335,41 +436,8 @@ class BasicArgumentParser(argparse.ArgumentParser):
             help="Number of bits for scale and zero-point quantization in double quantization. ",
         )
 
-        ## ===================== diffusion model ==================
-        self.add_argument(
-            "--guidance_scale",
-            default=7.5,
-            type=float,
-            help="Classifier-free guidance scale for diffusion models. "
-            "Higher values (7-20) make the model follow the prompt more closely. "
-            "Lower values give more creative/random results.",
-        )
-
-        self.add_argument(
-            "--num_inference_steps",
-            default=50,
-            type=int,
-            help="Number of denoising steps in the diffusion process. "
-            "More steps (50-100) usually give better quality but take longer. "
-            "Fewer steps (10-30) are faster but lower quality.",
-        )
-
-        self.add_argument(
-            "--generator_seed",
-            default=None,
-            type=int,
-            help="Random seed for image generation reproducibility. "
-            "Using the same seed produces identical results across runs.",
-        )
-
         ## ======================= eval =======================
         eval_args = self.add_argument_group("eval arguments")
-        eval_args.add_argument(
-            "--disable_trust_remote_code",
-            action="store_true",
-            help="Disable trusting remote code when loading models. "
-            "Use for security if you don't trust the model source.",
-        )
         eval_args.add_argument(
             "--tasks",
             "--task",
@@ -392,6 +460,20 @@ class BasicArgumentParser(argparse.ArgumentParser):
         )
         eval_args.add_argument(
             "--eval_task_by_task", action="store_true", help="Evaluate tasks sequentially instead of batching. "
+        )
+        eval_args.add_argument(
+            "--eval_backend",
+            default="hf",
+            type=str,
+            choices=["hf", "vllm"],
+            help="Backend to use for model evaluation. Use hf backend for evaluation by default.",
+        )
+        eval_args.add_argument(
+            "--vllm_args",
+            default=None,
+            type=str,
+            help="(for vllm) Custom vllm arguments in format: '--arg1=value1,--arg2=value2'. "
+            "Example: '--tensor_parallel_size=2,--gpu_memory_utilization=0.9'",
         )
         eval_args.add_argument(
             "--eval_model_dtype",
@@ -463,16 +545,52 @@ class BasicArgumentParser(argparse.ArgumentParser):
             type=str,
             help="Directory to save generated images during evaluation. " "Useful for visual inspection of results.",
         )
+        diffusion_args.add_argument(
+            "--guidance_scale",
+            default=7.5,
+            type=float,
+            help="Classifier-free guidance scale for diffusion models. "
+            "Higher values (7-20) make the model follow the prompt more closely. "
+            "Lower values give more creative/random results.",
+        )
+
+        diffusion_args.add_argument(
+            "--num_inference_steps",
+            default=50,
+            type=int,
+            help="Number of denoising steps in the diffusion process. "
+            "More steps (50-100) usually give better quality but take longer. "
+            "Fewer steps (10-30) are faster but lower quality.",
+        )
+
+        diffusion_args.add_argument(
+            "--generator_seed",
+            default=None,
+            type=int,
+            help="Random seed for image generation reproducibility. "
+            "Using the same seed produces identical results across runs.",
+        )
 
 
-def setup_parser(recipe="default"):
+def list_item():
+    args = argparse.ArgumentParser()
+    args.add_argument("item", type=str, help="item to list, e.g., format")
+    args = args.parse_args()
+    if args.item == "format" or args.item == "formats":
+        from auto_round.formats import OutputFormat
+
+        print("AutoRound supported output formats and quantization scheme:")
+        print(OutputFormat.get_support_matrix())
+
+
+def start(recipe="default"):
     recipe = RECIPES[recipe]
     parser = BasicArgumentParser()
     args = parser.parse_args()
     for k, v in recipe.items():
         if getattr(args, k) is None:
             setattr(args, k, v)
-    return args
+    tune(args)
 
 
 def tune(args):
@@ -482,8 +600,21 @@ def tune(args):
     if args.eval_bs is None:
         args.eval_bs = "auto"
     from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+    from transformers.utils.versions import require_version
 
-    from auto_round.utils import detect_device, get_library_version, logger
+    if args.tasks is not None:
+        require_version(
+            "lm_eval>=0.4.2",
+            "lm-eval is required for evaluation, please install it with `pip install 'lm-eval>=0.4.2'`",
+        )
+
+    from auto_round.utils import get_library_version, get_major_device, logger
+
+    if args.low_cpu_mem_usage:
+        logger.warning(
+            "`low_cpu_mem_usage` is deprecated and is now enabled by default. "
+            "To disable it, use `--disable_low_cpu_mem_usage`."
+        )
 
     if args.format is None:
         args.format = "auto_round"
@@ -504,10 +635,6 @@ def tune(args):
     if "marlin" in args.format and args.asym is True:
         raise RuntimeError("marlin backend only supports sym quantization, please remove --asym")
 
-    device_str, use_auto_mapping = get_device_and_parallelism(args.device_map)
-
-    import torch
-
     if args.enable_torch_compile:
         logger.info(
             "`torch.compile` is enabled to reduce tuning costs. "
@@ -526,8 +653,11 @@ def tune(args):
 
     if args.quant_lm_head:
         for format in formats:
-            if "auto_round" not in format and "fake" not in format:
-                auto_round_formats = [s for s in SUPPORTED_FORMATS if s.startswith("auto_round")]
+            # MLX (native ``mlx`` and ``auto_round:mlx``) supports per-layer
+            # mixed-bit quantization including lm_head; treat it the same as
+            # auto_round / fake here.
+            if "auto_round" not in format and "fake" not in format and "mlx" not in format:
+                auto_round_formats = [s for s in SUPPORTED_FORMATS if s.startswith("auto_round") or s == "mlx"]
                 raise ValueError(
                     f"{format} is not supported for lm-head quantization, please change to {auto_round_formats}"
                 )
@@ -580,10 +710,11 @@ def tune(args):
         act_group_size=args.act_group_size,
         act_data_type=args.act_data_type,
         act_dynamic=act_dynamic,
+        act_sym=None if not args.asym else False,
         super_bits=args.super_bits,
         super_group_size=args.super_group_size,
         quant_lm_head=args.quant_lm_head,
-        fp_layers=args.fp_layers,
+        ignore_layers=args.ignore_layers,
         static_kv_dtype=args.static_kv_dtype,
         static_attention_dtype=args.static_attention_dtype,
     )
@@ -601,36 +732,40 @@ def tune(args):
     extra_config.diffusion_config = diffusion_config
 
     layer_config = {}
+    if args.layer_config:
+        layer_config = parse_layer_config_arg(args.layer_config)
+        args.layer_config = layer_config
 
-    if getattr(args, "layer_config", None):
-        import json
-
-        raw = args.layer_config
-        if os.path.isfile(raw):
-            with open(raw, "r") as f:
-                layer_config = json.load(f)
-        else:
-            try:
-                layer_config = json.loads(raw)
-            except json.JSONDecodeError as e:
-                raise ValueError(
-                    f"--layer_config must be either a path to a JSON file or a valid JSON string. "
-                    f"Got: {raw[:200]}... Parse error: {e}"
-                )
-        if not isinstance(layer_config, dict):
-            raise ValueError(f"--layer_config must decode to a dict, got {type(layer_config)}")
-        logger.info(f"loaded layer_config with {len(layer_config)} override pattern(s): {list(layer_config.keys())}")
+    low_cpu_mem_usage = True
+    if args.disable_low_cpu_mem_usage:
+        low_cpu_mem_usage = False
 
     if args.avg_bits is not None:
         if args.options is None:
             raise ValueError("please set --options for auto scheme")
+        if enable_torch_compile:
+            logger.warning(
+                "`enable_torch_compile=True` with AutoScheme may cause compile errors "
+                "on some models. If so, try removing `--enable_torch_compile`."
+            )
         scheme = AutoScheme(
-            options=args.options, avg_bits=args.avg_bits, ignore_scale_zp_bits=args.ignore_scale_zp_bits
+            options=args.options,
+            avg_bits=args.avg_bits,
+            shared_layers=args.shared_layers,
+            ignore_scale_zp_bits=args.ignore_scale_zp_bits,
+            low_gpu_mem_usage=True,  # force it to be True as it uses much smaller vram but similar time cost
+            low_cpu_mem_usage=low_cpu_mem_usage,
         )
+    rot_config = None
+    if args.rotation_type:
+        from auto_round.algorithms.transforms.rotation.config import RotationConfig
+
+        rot_config = RotationConfig(hadamard_type=args.rotation_type)
 
     autoround: BaseCompressor = AutoRound(
         model=model_name,
         platform=args.platform,
+        format=args.format,
         scheme=scheme,
         dataset=args.dataset,
         iters=args.iters,
@@ -639,6 +774,7 @@ def tune(args):
         batch_size=args.batch_size,
         gradient_accumulate_steps=args.gradient_accumulate_steps,
         low_gpu_mem_usage=args.low_gpu_mem_usage,
+        low_cpu_mem_usage=low_cpu_mem_usage,
         device_map=args.device_map,
         enable_torch_compile=enable_torch_compile,
         seed=args.seed,
@@ -648,212 +784,27 @@ def tune(args):
         layer_config=layer_config,
         model_dtype=args.model_dtype,
         momentum=args.momentum,
+        trust_remote_code=not args.disable_trust_remote_code,
+        rotation_config=rot_config,
+        model_free=args.model_free,
+        disable_model_free=args.disable_model_free,
+        algorithm=getattr(args, "algorithm", None),
+        **(
+            {"duo_scaling": args.duo_scaling, "n_grid": args.n_grid}
+            if getattr(args, "algorithm", None) == "awq"
+            else {}
+        ),
     )
 
-    model_name = args.model.rstrip("/")
-
-    if model_name.split("/")[-1].strip(".") == "" and "gguf" not in args.format:
-        if autoround.group_size <= 0:
-            if "fp" in autoround.act_data_type:
-                suffix = f"afp{autoround.act_bits}"
-            else:
-                suffix = f"a{autoround.act_bits}"
-        else:
-            suffix = f"g{autoround.group_size}"
-        export_dir = os.path.join(args.output_dir, f"w{autoround.bits}{suffix}")
-    elif model_name.split("/")[-1].strip(".") == "" and "gguf" in args.format:
-        export_dir = args.output_dir
-    elif model_name.split("./")[-1].strip("./") != "" and "gguf" in args.format:
-        export_dir = os.path.join(args.output_dir, model_name.split("/")[-1] + "-gguf")
-    else:
-        if autoround.group_size <= 0:
-            if "fp" in autoround.act_data_type:
-                suffix = f"afp{autoround.act_bits}"
-            else:
-                suffix = f"a{autoround.act_bits}"
-        else:
-            suffix = f"g{autoround.group_size}"
-        export_dir = os.path.join(args.output_dir, model_name.split("/")[-1] + f"-w{autoround.bits}{suffix}")
-
-    model, folders = autoround.quantize_and_save(export_dir, format=args.format)  # pylint: disable=E1101
+    # ======================= Quantize and save model =======================
+    # Export directory is now derived automatically inside quantize_and_save via
+    # BaseCompressor._get_export_dir(), so we only need to pass the base output_dir.
+    model, folders = autoround.quantize_and_save(args.output_dir, format=args.format)  # pylint: disable=E1101
     tokenizer = autoround.tokenizer  # pylint: disable=E1101
-
-    model.eval()
     clear_memory()
 
-    eval_model_dtype = get_model_dtype(args.eval_model_dtype, "auto")
-
-    # diffusion model has different evaluation path
-    if getattr(autoround, "diffusion", False):
-        pipe = autoround.pipe
-        pipe.to(model.dtype)
-        pipe.transformer = model
-        device_str = detect_device(device_str)
-        pipe = pipe.to(device_str)
-        if pipe.dtype != eval_model_dtype and eval_model_dtype != "auto":
-            pipe.to(getattr(torch, eval_model_dtype))
-
-        gen_kwargs = {
-            "guidance_scale": args.guidance_scale,
-            "output_type": "pil",
-            "num_inference_steps": args.num_inference_steps,
-            "generator": (
-                None
-                if args.generator_seed is None
-                else torch.Generator(device=pipe.device).manual_seed(args.generator_seed)
-            ),
-        }
-        if not os.path.exists(args.image_save_dir):
-            os.makedirs(args.image_save_dir)
-
-        if args.prompt is not None:
-            outputs = pipe(prompt=args.prompt, **gen_kwargs)
-            outputs.images[0].save(os.path.join(args.image_save_dir, "img.png"))
-            logger.info(
-                f"Image generated with prompt {args.prompt} is saved as {os.path.join(args.image_save_dir, 'img.png')}"
-            )
-
-        if args.prompt_file is not None:
-            from auto_round.compressors.diffusion import diffusion_eval
-
-            metrics = args.metrics.split(",")
-            diffusion_eval(pipe, args.prompt_file, metrics, args.image_save_dir, 1, gen_kwargs)
-        return
-
-    lm_eval_version = get_library_version("lm-eval")
-
-    eval_folder = folders[-1]
-    if args.tasks is None or args.tasks == "" or eval_folder is None:
-        return
-
-    tasks = args.tasks
-    if isinstance(tasks, str):
-        tasks = tasks.split(",")
-
-    from lm_eval.utils import make_table  # pylint: disable=E0401
-
-    logger.info(f"Using lm-eval version {lm_eval_version}")
-    eval_gguf_model = False
-    for file in os.listdir(eval_folder):
-        if file.endswith("gguf"):
-            eval_gguf_model = True
-            break
-
-    import time
-
-    if "llama" in args.model.lower() and not args.add_bos_token:
-        logger.warning("set add_bos_token=True for llama model.")
-        args.add_bos_token = True
-    if (autoround.act_bits <= 8 and formats[-1] == "fake") or eval_gguf_model:
-        if eval_gguf_model:
-            # for file in os.listdir(eval_folder):
-            #     gguf_file = file
-            gguf_file = None
-            gguf_format = None  # Initialize gguf_format to None
-            # gguf folder only contains one file
-            for format in formats:
-                if format.startswith("gguf"):
-                    gguf_format = format.split(":")[-1].upper()
-            if gguf_format is None:  # Validate gguf_format after the loop
-                logger.error("No valid gguf format found in formats. Please check the input.")
-                sys.exit(-1)
-            for file in os.listdir(eval_folder):
-                if gguf_format in file:
-                    gguf_file = file
-
-            logger.warning("evaluating gguf model is an experimental feature, the accuracy may be not correct.")
-            if eval_model_dtype == "float32" or eval_model_dtype == "auto":
-                logger.warning(
-                    "set '--eval_model_dtype bf16' can significantly speed up evaluation for gguf model,"
-                    " but may affect accuracy."
-                )
-            if gguf_file is None:
-                logger.error("Cannot find correct gguf file for evaluation, please check.")
-                sys.exit(-1)
-            model = AutoModelForCausalLM.from_pretrained(
-                eval_folder, gguf_file=gguf_file, device_map="auto", torch_dtype=eval_model_dtype
-            )
-            model.eval()
-            tokenizer = AutoTokenizer.from_pretrained(eval_folder, gguf_file=gguf_file)
-        else:
-            if hasattr(model, "hf_device_map") and len(model.hf_device_map) > 1:
-                from accelerate.big_modeling import dispatch_model
-
-                dispatch_model(model, model.hf_device_map)
-            else:
-                device_str = detect_device(device_str)
-                model = model.to(device_str)
-            if model.dtype != eval_model_dtype and eval_model_dtype != "auto":
-                model.to(getattr(torch, eval_model_dtype))
-
-        if args.eval_task_by_task:
-            eval_task_by_task(
-                model,
-                tokenizer=tokenizer,
-                device=device_str,
-                tasks=args.tasks,
-                limit=args.limit,
-                batch_size=args.eval_bs,
-                eval_model_dtype=eval_model_dtype,
-                add_bos_token=args.add_bos_token,
-            )
-        else:
-            if args.eval_bs is None or args.eval_bs == "auto":
-                logger.warning("This API does not support auto currently, reset eval_bs to 16")
-                args.eval_bs = 16
-            from auto_round.eval.evaluation import simple_evaluate_user_model
-
-            st = time.time()
-
-            res = simple_evaluate_user_model(
-                model,
-                tokenizer,
-                tasks=tasks,
-                batch_size=args.eval_bs,
-                limit=args.limit,
-                device=device_str,
-                eval_model_dtype=eval_model_dtype,
-                add_bos_token=args.add_bos_token,
-            )
-            print(make_table(res))
-            print("evaluation running time=%ds" % (time.time() - st))
-    else:
-        if args.eval_task_by_task:
-            eval_task_by_task(
-                eval_folder,
-                device=device_str,
-                tasks=args.tasks,
-                batch_size=args.eval_bs,
-                limit=args.limit,
-                eval_model_dtype=eval_model_dtype,
-                mllm=autoround.mllm,  # pylint: disable=E1101
-                add_bos_token=args.add_bos_token,
-            )
-        else:
-            from auto_round.eval.evaluation import simple_evaluate
-
-            tasks, model_args, device_str = _eval_init(
-                args.tasks, eval_folder, args.device_map, args.disable_trust_remote_code, dtype=eval_model_dtype
-            )
-            st = time.time()
-            model_args += f",add_bos_token={args.add_bos_token}"
-            if autoround.mllm:  # pylint: disable=E1101
-                model_type = "hf-multimodal"
-                if args.eval_bs is None or args.eval_bs == "auto":
-                    logger.warning("hf-multimodal models does not support auto currently, reset eval_bs to 16")
-                    args.eval_bs = 16
-            else:
-                model_type = "hf"
-            res = simple_evaluate(
-                model=model_type,
-                model_args=model_args,
-                tasks=tasks,
-                device=device_str,
-                batch_size=args.eval_bs,
-                limit=args.limit,
-            )
-            print(make_table(res))
-            print("evaluation running time=%ds" % (time.time() - st))
+    # ======================= Model evaluation =======================
+    run_model_evaluation(model, tokenizer, autoround, folders, formats, args)
 
 
 def setup_eval_parser():
@@ -864,7 +815,7 @@ def setup_eval_parser():
 
 def run_eval():
     from auto_round.logger import logger
-    from auto_round.utils import is_mllm_model
+    from auto_round.utils import is_gguf_model, is_mllm_model
 
     args = setup_eval_parser()
     assert args.model or args.model_name, "[model] or --model MODEL_NAME should be set."
@@ -874,13 +825,14 @@ def run_eval():
     if "llama" in args.model.lower() and not args.add_bos_token:
         logger.warning("set add_bos_token=True for llama model.")
         args.add_bos_token = True
-    if is_mllm_model(args.model):
+    if not is_gguf_model(args.model) and is_mllm_model(args.model):
         args.mllm = True
 
     if args.eval_task_by_task:
         eval_task_by_task(
             model=args.model,
             device=args.device_map,
+            limit=args.limit,
             tasks=args.tasks,
             batch_size=args.eval_bs,
             trust_remote_code=not args.disable_trust_remote_code,
@@ -892,27 +844,41 @@ def run_eval():
 
 
 def run():
-    if "--eval" in sys.argv:
-        sys.argv.remove("--eval")
+    if "list" in sys.argv or "--list" in sys.argv:
+        if "list" in sys.argv:
+            sys.argv.remove("list")
+        if "--list" in sys.argv:
+            sys.argv.remove("--list")
+        list_item()
+        exit()
+    if "--eval" in sys.argv or "eval" in sys.argv:
+        if "--eval" in sys.argv:
+            sys.argv.remove("--eval")
+        if "eval" in sys.argv:
+            sys.argv.remove("eval")
         run_eval()
     else:
-        args = setup_parser()
-        tune(args)
+        start()
 
 
 def run_best():
-    args = setup_parser("best")
-    tune(args)
+    start("best")
 
 
 def run_light():
-    args = setup_parser("light")
-    tune(args)
+    start("light")
 
 
-def run_fast():
-    args = setup_parser("fast")
-    tune(args)
+def run_rtn():
+    start("rtn")
+
+
+def run_opt_rtn():
+    start("opt_rtn")
+
+
+def run_mllm():
+    run()
 
 
 if __name__ == "__main__":

@@ -15,17 +15,21 @@
 import copy
 import json
 import os
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import fields
+from typing import Callable, Union
 
-import threadpoolctl as tctl
 import torch
 import transformers
 from tqdm import tqdm
 
 from auto_round.data_type.utils import reshape_pad_tensor_by_group_size, revert_tensor_by_pad
 from auto_round.export.export_to_autoround.utils import check_neq_config
-from auto_round.export.utils import filter_quantization_config, save_model
+from auto_round.export.utils import (
+    filter_quantization_config,
+    is_immediate_saving_mode,
+    release_layer_safely,
+    save_model,
+)
 from auto_round.logger import logger
 from auto_round.schemes import QuantizationScheme
 from auto_round.utils import (
@@ -36,6 +40,7 @@ from auto_round.utils import (
     get_module,
     get_packing_device,
     set_module,
+    to_standard_regex,
 )
 
 
@@ -71,7 +76,33 @@ class FP8QLinear(torch.nn.Module):
             self.register_buffer("input_scale", input_scale.to(dtype))
 
 
-def pack_layer(layer_name, model, data_type, device=None):
+class FP8BlockQLinear(torch.nn.Module):
+
+    def __init__(
+        self,
+        in_features,
+        out_features,
+        weight,
+        weight_scale,
+        bias=None,
+        weight_zp=None,
+        input_scale=None,
+        dtype=torch.bfloat16,
+    ):
+        super().__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+        self.weight = torch.nn.Parameter(weight, requires_grad=False)
+
+        if bias is not None:
+            self.bias = torch.nn.Parameter(bias, requires_grad=False)
+        else:
+            self.register_parameter("bias", None)
+
+        self.register_buffer("weight_scale_inv", weight_scale.to(dtype))
+
+
+def pack_layer(layer_name, model, data_type, device=None, unsqueeze=False):
     """
      Packs a model layer for quantization based on its type and configuration.
 
@@ -100,7 +131,7 @@ def pack_layer(layer_name, model, data_type, device=None):
         return
 
     orig_device = layer.weight.device
-    scale = layer.scale.view(-1)
+    scale = layer.scale if isinstance(layer.group_size, tuple) else layer.scale.view(-1)
     zp = layer.zp
     weight = layer.weight
     weight, orig_shape, pad_len = reshape_pad_tensor_by_group_size(weight, layer.group_size)
@@ -112,9 +143,15 @@ def pack_layer(layer_name, model, data_type, device=None):
     if zp is not None:
         if isinstance(zp, torch.Tensor):
             zp = zp.to(packing_device)
-        q_weight = weight.to(packing_device) / scale.to(packing_device).unsqueeze(-1) + zp
+        if isinstance(layer.group_size, tuple):
+            q_weight = weight.to(packing_device) / scale.unsqueeze(-1).unsqueeze(-1).to(packing_device) + zp
+        else:
+            q_weight = weight.to(packing_device) / scale.to(packing_device).unsqueeze(-1) + zp
     else:
-        q_weight = weight.to(packing_device) / scale.to(packing_device).unsqueeze(-1)
+        if isinstance(layer.group_size, tuple):
+            q_weight = weight.to(packing_device) / scale.unsqueeze(-1).unsqueeze(-1).to(packing_device)
+        else:
+            q_weight = weight.to(packing_device) / scale.to(packing_device).unsqueeze(-1)
     q_weight = revert_tensor_by_pad(q_weight, orig_shape=orig_shape, pad_len=pad_len)
     q_weight = torch.clamp(q_weight, info.min, info.max)
     q_weight = q_weight.to(torch_dtype)
@@ -128,7 +165,8 @@ def pack_layer(layer_name, model, data_type, device=None):
         in_features = layer.weight.shape[0]
         out_features = layer.weight.shape[1]
     bias = layer.bias
-    my_linear = FP8QLinear(
+    linear_cls = FP8BlockQLinear if isinstance(layer.group_size, tuple) else FP8QLinear
+    my_linear = linear_cls(
         in_features,
         out_features,
         weight=q_weight,
@@ -138,29 +176,55 @@ def pack_layer(layer_name, model, data_type, device=None):
         input_scale=act_scale,
         dtype=model.dtype,
     )
+    if (
+        unsqueeze
+        and isinstance(my_linear, FP8QLinear)
+        and len(my_linear.weight_scale.shape)
+        and my_linear.weight_scale.shape[0] != 1
+    ):
+        my_linear.weight_scale = my_linear.weight_scale.reshape(-1, 1)
 
     my_linear.to(orig_device)
     set_module(model, layer_name, my_linear)
 
+    # Inject rotation buffers right after packing so that
+    # ShardWriter.save_module() captures them before offloading to meta.
+    if hasattr(model, "_rotation_config"):
+        from auto_round.algorithms.transforms import inject_rotation_buffers_on_layer
 
-def save_quantized_as_autoround(output_dir, inplace=True, backend="auto_round", **kwargs):
-    model = kwargs["model"]
+        inject_rotation_buffers_on_layer(layer_name, my_linear, model)
+
+    # Note: release weight and bias explicitly, in case they are referenced elsewhere
+    release_layer_safely(layer)
+
+
+def save_quantized_as_autoround(
+    output_dir: str,
+    model: torch.nn.Module = None,
+    tokenizer: Callable = None,
+    layer_config: dict = None,
+    inplace: bool = True,
+    backend: str = None,
+    device: Union[str, torch.device] = "cpu",
+    serialization_dict: dict = None,
+    quant_method: str = "auto-round",
+    **kwargs,
+):
     safe_serialization = True if "safe_serialization" not in kwargs.keys() else kwargs["safe_serialization"]
     if not inplace:
         model = copy.deepcopy(model.to("cpu"))
-    layer_config = kwargs["layer_config"]
-    quantization_config = kwargs["serialization_dict"]
+    quantization_config = serialization_dict
     quantization_config["block_name_to_quantize"] = quantization_config.pop("to_quant_block_names", None)
-    quantization_config["quant_method"] = "auto-round"
-    if "e5m2" in kwargs.get("data_type", "fp8"):
+    quantization_config["quant_method"] = quant_method
+    if backend:
+        quantization_config["packing_format"] = backend
+    if "e5m2" in serialization_dict.get("data_type", "fp8"):
         quantization_config["fmt"] = "e5m2"
     else:
         quantization_config["fmt"] = "e4m3"
     quantization_config["activation_scheme"] = "dynamic" if quantization_config["act_dynamic"] else "static"
 
-    tokenizer = kwargs.get("tokenizer", None)
     processor = kwargs.get("processor", None)
-    device = kwargs.get("device", None)
     image_processor = kwargs.get("image_processor", None)
     extra_config = {}
     block_name_to_quantize = quantization_config["block_name_to_quantize"]
@@ -177,31 +241,34 @@ def save_quantized_as_autoround(output_dir, inplace=True, backend="auto_round", 
         elif cfg["in_blocks"] or (
             block_name_to_quantize is not None and check_start_with_block_name(layer_name, block_name_to_quantize)
         ):
-            neq_keys = check_neq_config(cfg, **{k: quantization_config[k] for k in scheme_keys})
+            neq_keys = check_neq_config(cfg, **{k: quantization_config.get(k) for k in scheme_keys})
             if len(neq_keys) > 0:
                 extra_config[layer_name] = {}
-                for key in scheme_keys:
+                for key in neq_keys:
                     if cfg[key] is not None:
                         extra_config[layer_name][key] = cfg[key]
 
     if len(extra_config) > 0:
         quantization_config["extra_config"] = extra_config
     names = list(layer_config.keys())
-    max_workers = 1
-    if not torch.cuda.is_available() and not torch.xpu.is_available():
-        max_workers = 2  ## 2 with cuda packing will cause hang occasionally
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        with tqdm(total=len(names), leave=True) as pbar:
+    for name in tqdm(names, desc="packing", leave=True):
+        pack_layer(name, model, serialization_dict.get("data_type", "fp8"), device)
+    regex_config = quantization_config.pop("regex_config")
+    if regex_config is not None:
+        for name in regex_config.keys():
+            regex_name = to_standard_regex(name)
+            extra_config[regex_name] = {**{k: regex_config[name][k] for k in scheme_keys}}
 
-            def wrapper(name):
-                pbar.set_description(f"packing {name}")
-                with tctl.threadpool_limits(limits=1):
-                    pack_layer(name, model, kwargs.get("data_type", "fp8"), device)
-                pbar.update(1)
-
-            for _ in executor.map(wrapper, names):
-                pass
+    if len(extra_config) > 0:
+        quantization_config["extra_config"] = extra_config
     filter_quantization_config(quantization_config)
+
+    # Inject rotation buffers for non-shard path and persist config
+    if hasattr(model, "_rotation_config"):
+        from auto_round.algorithms.transforms import inject_rotation_buffers_bulk
+
+        inject_rotation_buffers_bulk(model, quantization_config)
+
     if hasattr(model, "config"):
         model.config.quantization_config = quantization_config
     if output_dir is None:
@@ -210,7 +277,8 @@ def save_quantized_as_autoround(output_dir, inplace=True, backend="auto_round", 
     if output_dir is None:
         model.tokenizer = tokenizer
         return model
-    if os.path.exists(output_dir):
+    immediate_saving = is_immediate_saving_mode(model, serialization_dict)
+    if os.path.exists(output_dir) and not immediate_saving:
         logger.warning(f"{output_dir} already exists, this may cause model conflict")
     if tokenizer is not None:
         tokenizer.save_pretrained(output_dir)
@@ -225,6 +293,12 @@ def save_quantized_as_autoround(output_dir, inplace=True, backend="auto_round", 
         dtype = torch.float16  ## awq kernel only supports float16 on cuda
     else:
         dtype = None
-    save_model(model, output_dir, safe_serialization=safe_serialization, dtype=dtype)
+    save_model(model, output_dir, safe_serialization=safe_serialization, dtype=dtype, immediate_saving=immediate_saving)
+
+    # Save rotation config to config.json for load-time reconstruction
+    if hasattr(model, "_rotation_config"):
+        from auto_round.algorithms.transforms import save_rotation_config
+
+        save_rotation_config(model, output_dir)
 
     return model

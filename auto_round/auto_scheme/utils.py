@@ -21,12 +21,14 @@ from accelerate.utils import get_balanced_memory
 
 from auto_round.schemes import QuantizationScheme, preset_name_to_scheme
 from auto_round.utils import (
+    DEVICE_ENVIRON_VARIABLE_MAPPING,
     SUPPORTED_LAYER_TYPES,
     check_to_quantized,
     get_block_names,
     get_layer_features,
     get_module,
     is_hpex_available,
+    normalize_no_split_modules,
     parse_available_devices,
 )
 
@@ -64,8 +66,16 @@ def remove_quant_scheme(
         model: The model whose layers are to be cleared.
     """
     scheme_keys = [f.name for f in fields(QuantizationScheme)] + ["scale_dtype"]
+    # `rotation_config` is a QuantizationScheme field but on the model root
+    # it carries the active Hadamard rotation state (weights + hooks). Deleting
+    # it there would silently corrupt the rotation transform, so we never strip
+    # `rotation_config` from the top-level model object.
+    root_preserve = {"rotation_config"}
     for n, m in model.named_modules():
+        is_root = n == ""
         for key in scheme_keys:
+            if is_root and key in root_preserve:
+                continue
             if hasattr(m, key):
                 delattr(m, key)
 
@@ -76,6 +86,7 @@ def compute_avg_bits_for_scheme(
     fixed_layer_scheme: dict[str, dict],
     scheme: Union[str, dict, None] = None,
     ignore_scale_zp_bits: bool = False,
+    clean_scheme: bool = True,
 ) -> tuple[float, float]:
     """Compute the average and total bit usage for the given quantization scheme.
 
@@ -85,6 +96,7 @@ def compute_avg_bits_for_scheme(
         fixed_layer_scheme: Dictionary of fixed per-layer quantization schemes.
         scheme: Optional scheme to temporarily apply before measuring.
         ignore_scale_zp_bits: If True, ignores overhead from scale and zero-points.
+        clean_scheme: If True, removes the applied quantization scheme after computation.
 
     Returns:
         A tuple (avg_bits, total_quantized_bits):
@@ -103,13 +115,15 @@ def compute_avg_bits_for_scheme(
         #     continue
         if not hasattr(module, "weight"):
             continue
-        total_params += module.weight.numel()
+        n_param = module.weight.numel()
+        if n_param == 0 and hasattr(module, "_cached_weight_numel"):
+            n_param = module._cached_weight_numel
+        total_params += n_param
         layer_bits, _ = compute_layer_bits(module, ignore_scale_zp_bits)
         total_quantized_bits += layer_bits
-
     avg_bits = float(total_quantized_bits) / total_params
 
-    if scheme is not None:
+    if scheme is not None and clean_scheme:
         remove_quant_scheme(model)
 
     return avg_bits, total_quantized_bits
@@ -122,7 +136,6 @@ def compute_avg_bits_for_model(model: torch.nn.Module, ignore_scale_zp_bits: boo
         model: The model to analyze.
         ignore_scale_zp_bits: If True, ignores overhead from scale and zero-points.
         if scheme is not None:
-        apply_quant_scheme(model, quant_layer_names, fixed_layer_scheme, scheme)
     """
 
     total_params = 0
@@ -133,9 +146,10 @@ def compute_avg_bits_for_model(model: torch.nn.Module, ignore_scale_zp_bits: boo
             continue
         if not hasattr(module, "weight"):
             continue
-        # if isinstance(module,torch.nn.Embedding): # Tricky setting for Embedding
-        #     continue
-        total_params += module.weight.numel()
+        n_param = module.weight.numel()
+        if n_param == 0 and hasattr(module, "_cached_weight_numel"):
+            n_param = module._cached_weight_numel
+        total_params += n_param
         layer_bits, _ = compute_layer_bits(module, ignore_scale_zp_bits)
         total_quantized_bits += layer_bits
 
@@ -159,6 +173,9 @@ def compute_layer_bits(
     """
     weight = layer.weight
     n_param = weight.numel()
+    # Use cached numel when weight has been cleared to an empty tensor (low_cpu_mem_usage offload)
+    if n_param == 0 and hasattr(layer, "_cached_weight_numel"):
+        n_param = layer._cached_weight_numel
     weight_bits = getattr(layer, "bits", 16)
     group_size = getattr(layer, "group_size", 128)
     data_type = getattr(layer, "data_type", "int")
@@ -205,53 +222,6 @@ def compute_layer_bits(
     return total_bits, avg_bits
 
 
-# Important Notice This dispatch does not follow dict device_map, just extract all available devices and use them
-def dispatch_model_by_all_available_devices(
-    model: torch.nn.Module, device_map: Union[str, int, dict, None]
-) -> torch.nn.Module:
-    if device_map is None:
-        device_map = 0
-
-    no_split_modules = getattr(model, "_no_split_modules", [])
-    if device_map == "auto":
-        max_memory = get_balanced_memory(
-            model,
-            max_memory=None,
-            no_split_module_classes=no_split_modules,
-        )
-        device_map = infer_auto_device_map(model, max_memory=max_memory, no_split_module_classes=no_split_modules)
-        model = dispatch_model(model, device_map=device_map)
-        return model
-
-    devices = parse_available_devices(device_map)
-
-    if len(devices) == 1:
-        model.to(devices[0])
-        return model
-
-    max_memory = get_balanced_memory(
-        model,
-        max_memory=None,
-        no_split_module_classes=no_split_modules,
-    )
-
-    # Filter max_memory with devices
-    #  assume only one GPU model
-    new_max_memory = {}
-    for device in devices:
-        if ":" in device:
-            device = int(device.split(":")[-1])
-        elif device == "cpu":
-            device = "cpu"
-        else:
-            raise ValueError(f"Unsupported device {device} in device_map: {device_map}")
-        new_max_memory[device] = max_memory[device]
-
-    device_map = infer_auto_device_map(model, max_memory=max_memory, no_split_module_classes=no_split_modules)
-    model = dispatch_model(model, device_map=device_map)
-    return model
-
-
 def merge_lists_unionfind(list_of_lists):
     parent = {}
 
@@ -266,7 +236,7 @@ def merge_lists_unionfind(list_of_lists):
         if root_x != root_y:
             parent[root_y] = root_x
 
-    # 初始化并查集
+    # Initialize Union-Find
     for lst in list_of_lists:
         for item in lst:
             if item not in parent:
@@ -274,7 +244,7 @@ def merge_lists_unionfind(list_of_lists):
         for i in range(1, len(lst)):
             union(lst[0], lst[i])
 
-    # 收集结果
+    # Collect results
     groups = {}
     for item in parent:
         root = find(item)
@@ -300,7 +270,7 @@ def parse_shared_layers(model: torch.nn.Module, shared_patterns: Iterable[Iterab
         return []
     # Retrieve all high-level block names (for example, transformer blocks)
     for n, m in model.named_modules():
-        m.tmp_name = n  # attach global name
+        m.global_name = n  # attach global name
 
     block_names = get_block_names(model, quant_vision=True)
     block_names = [item for sublist in block_names for item in sublist]
@@ -329,7 +299,7 @@ def parse_shared_layers(model: torch.nn.Module, shared_patterns: Iterable[Iterab
         block_layer_names = []
         for name in block_layer_local_names:
             module = get_module(block_module, name)
-            block_layer_names.append(module.tmp_name)
+            block_layer_names.append(module.global_name)
 
         for group in fuzzy_match_groups:
             matched_layers = set()

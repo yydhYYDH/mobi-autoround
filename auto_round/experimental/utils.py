@@ -12,9 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import Any
+
 import torch
 
+from auto_round.algorithms.transforms.rotation.config import RotationConfig
+from auto_round.algorithms.transforms.rotation.transforms import HADAMARDS
+from auto_round.compressors.utils import is_mx_fp, is_nv_fp
 from auto_round.utils import logger
+
+SUPPORTED_QUANTIZATION_SCHEMES = ["MXFP8", "MXFP4", "NVFP4"]
 
 
 def per_tensor_fp8_qdq(
@@ -26,7 +33,7 @@ def per_tensor_fp8_qdq(
     return qdq_tensor, scale
 
 
-# @torch.compiler.disable
+@torch.compiler.disable
 def update_parameter_data(module: torch.nn.Module, new_val: torch.Tensor, name: str):
     """
     Update the data of a parameter in a module.
@@ -70,6 +77,88 @@ def normalize_static_kv_dtype(static_kv_dtype: str | torch.dtype) -> torch.dtype
 
 def is_attention_module(module: torch.nn.Module):
     # FIXME: Handle this better.
-    return "attention" in module.__class__.__name__.lower() and (
-        hasattr(module, "k_proj") or hasattr(module, "v_proj") or hasattr(module, "qkv_proj")
+    return (
+        "attention" in module.__class__.__name__.lower()
+        and module.__class__.__name__ != "Llama4VisionAttention"  # llama4 vision attention doesn't have cache
+        and (
+            hasattr(module, "k_proj")
+            or hasattr(module, "v_proj")
+            or hasattr(module, "qkv_proj")
+            or hasattr(module, "kv_b_proj")  # for DeepSpeed
+        )
     )
+
+
+def _clean_param_or_buff_if_exists(module: torch.nn.Module, name_tuple: tuple[str, ...]):
+    """
+    Deletes parameters or buffers from a module if they exist.
+
+    :param module: module to delete parameters/buffers from
+    :param name_tuple: tuple of parameter/buffer names to delete
+    """
+    for name in name_tuple:
+        if hasattr(module, name):
+            try:
+                delattr(module, name)
+            except Exception as e:
+                logger.warning(f"Could not delete {name} from module {module}: {e}")
+
+
+def clean_model_parameters_and_buffers_(model: torch.nn.Module, name_tuple: tuple[str, ...]):
+    """
+    Cleans parameters and buffers from all modules in the model.
+
+    :param model: model to clean parameters/buffers from
+    :param name_tuple: tuple of parameter/buffer names to delete
+    """
+    for module in model.modules():
+        _clean_param_or_buff_if_exists(module, name_tuple)
+
+
+def is_triton_kernel_available(data_type: str) -> bool:
+    """
+    Best-effort check for whether Triton kernel path can be used.
+    """
+    if is_nv_fp(data_type):
+        return False
+    try:
+        import triton  # pylint: disable=E0401
+    except Exception:
+        return False
+
+    if not torch.cuda.is_available():
+        return False
+
+    try:
+        from auto_round.algorithms.transforms.rotation.utils.triton.mxfp4 import (  # pylint: disable=E0401
+            mxfp4_forward_kernel_wrapper,
+        )
+    except Exception:
+        return False
+
+    return True
+
+
+def dump_group_size_to_rotation_config(rotation_config: str | dict | RotationConfig, group_size: int):
+    from auto_round.algorithms.transforms.rotation.config import dump_group_size_to_rotation_config as _impl
+
+    return _impl(rotation_config, group_size)
+
+
+def to_dict_rotation_config(rotation_config: str | dict | RotationConfig):
+    from auto_round.algorithms.transforms.rotation.config import to_dict_rotation_config as _impl
+
+    return _impl(rotation_config)
+
+
+def normalize_rotation_config(rotation_config: str | dict | RotationConfig | None, data_type: str) -> dict[str, Any]:
+    from auto_round.algorithms.transforms.rotation.config import normalize_rotation_config as _impl
+
+    return _impl(rotation_config, data_type)
+
+
+def check_supported_schemes(scheme: str):
+    if scheme not in SUPPORTED_QUANTIZATION_SCHEMES:
+        raise ValueError(
+            f"Unsupported quantization scheme: {scheme}. Currently {SUPPORTED_QUANTIZATION_SCHEMES} are supported."
+        )

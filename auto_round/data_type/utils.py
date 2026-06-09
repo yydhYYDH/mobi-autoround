@@ -14,16 +14,18 @@
 
 import math
 from functools import lru_cache
-from typing import List
+from math import ceil
+from typing import List, Union
 
 import torch
 from torch.nn import Linear, Module
 
+from auto_round.compressors.utils import is_nv_fp
 from auto_round.data_type.register import QUANT_FUNC_WITH_DTYPE
-from auto_round.utils import logger
+from auto_round.utils import check_to_quantized, logger
 
 
-def reshape_pad_tensor_by_group_size(data: torch.Tensor, group_size: int, val: float = 0.0):
+def reshape_pad_tensor_by_group_size(data: torch.Tensor, group_size: Union[int, list], val: float = 0.0):
     """Reshapes and pads the tensor to ensure that it can be quantized in groups of `group_size`.
 
     This function adjusts the
@@ -34,7 +36,7 @@ def reshape_pad_tensor_by_group_size(data: torch.Tensor, group_size: int, val: f
 
     Args:
         data (torch.Tensor): The input tensor to be reshaped and padded.
-        group_size (int): The size of the groups that the tensor should be reshaped into.
+        group_size (int or tuple): The size of the groups that the tensor should be reshaped into.
 
     Returns:
         torch.Tensor: The reshaped and padded tensor, if necessary.
@@ -43,6 +45,14 @@ def reshape_pad_tensor_by_group_size(data: torch.Tensor, group_size: int, val: f
     """
     orig_shape = data.shape
     pad_len = 0
+    if isinstance(group_size, tuple):
+        assert len(group_size) == 2, f"Only support 2D group_size, but get {len(group_size)}"
+        M, N = group_size
+        pad_len_m = ceil(orig_shape[0] / M) * M - orig_shape[0]
+        pad_len_n = ceil(orig_shape[1] / N) * N - orig_shape[1]
+        data_new = torch.nn.functional.pad(data, (0, pad_len_n, 0, pad_len_m))
+        data_new = data_new.view(data_new.shape[0] // M, M, data_new.shape[1] // N, N).permute(0, 2, 1, 3)
+        return data_new, orig_shape, (pad_len_m, pad_len_n)
     if group_size == 0:
         data = data.reshape(1, -1)
         return data, orig_shape, pad_len
@@ -54,13 +64,13 @@ def reshape_pad_tensor_by_group_size(data: torch.Tensor, group_size: int, val: f
         data = data.reshape(-1, group_size)
         return data, orig_shape, pad_len
     else:
-        pad_len = (data.shape[1] + group_size - 1) // group_size * group_size - data.shape[1]
+        pad_len = ceil(data.shape[1] / group_size) * group_size - data.shape[1]
         data_new = torch.nn.functional.pad(data, (0, pad_len), value=val)
         data_new = data_new.reshape(-1, group_size)
         return data_new, orig_shape, pad_len
 
 
-def revert_tensor_by_pad(data: torch.Tensor, orig_shape: tuple, pad_len: int):
+def revert_tensor_by_pad(data: torch.Tensor, orig_shape: tuple, pad_len: Union[int, list]):
     """Reverts the tensor to its original shape by removing padding.
 
     This function removes the padding added during reshaping and returns the tensor to
@@ -69,11 +79,15 @@ def revert_tensor_by_pad(data: torch.Tensor, orig_shape: tuple, pad_len: int):
     Args:
         data (torch.Tensor): The reshaped and possibly padded tensor.
         orig_shape (tuple): The original shape of the tensor before reshaping.
-        pad_len (int): The length of the padding to be removed.
+        pad_len (int or tuple): The length of the padding to be removed.
 
     Returns:
         torch.Tensor: The tensor restored to its original shape.
     """
+    if isinstance(pad_len, tuple):
+        assert len(pad_len) == 2, f"Only support 2D group_size, but get {len(pad_len)}"
+        data = data.permute(0, 2, 1, 3).reshape(orig_shape[0] + pad_len[0], orig_shape[1] + pad_len[1])
+        return data[: data.shape[0] - pad_len[0], : data.shape[1] - pad_len[1]]
     if pad_len == 0:
         return data.reshape(orig_shape)
     else:
@@ -87,7 +101,9 @@ def revert_tensor_by_pad(data: torch.Tensor, orig_shape: tuple, pad_len: int):
         return data_new
 
 
-def get_quant_func(dtype: str, bits: int, sym: bool, disable_opt_rtn=False) -> tuple[callable, str]:
+def get_quant_func(
+    dtype: str, bits: int, sym: bool, disable_opt_rtn=False, group_size=None, iters=200
+) -> tuple[callable, str]:
     """Retrieve the quantization function based on data type, bit width, and symmetry.
 
     This function returns the appropriate quantization function from the QUANT_FUNC_WITH_DTYPE
@@ -99,6 +115,7 @@ def get_quant_func(dtype: str, bits: int, sym: bool, disable_opt_rtn=False) -> t
         bits (int): The bit width for the quantization (e.g., 2,4,8).
         sym (bool): A flag indicating whether the quantization is symmetric (True) or asymmetric (False).
         disable_opt_rtn(bool): whether to disable optimized rtn.
+        group_size (tuple): The block size for weight quantization (e.g., (128, 128)).
 
     Returns:
         function: The quantization function corresponding to the specified parameters.
@@ -115,12 +132,35 @@ def get_quant_func(dtype: str, bits: int, sym: bool, disable_opt_rtn=False) -> t
     def pad_bits(data_type):
         return data_type + str(bits)
 
-    if not disable_opt_rtn:
+    if not disable_opt_rtn and iters == 0:
+        rtn_data_type = "opt_rtn_" + dtype
+        data_types = [rtn_data_type, pad_bits(rtn_data_type), pad_sym(rtn_data_type), pad_sym(pad_bits(rtn_data_type))]
+        for data_type in data_types:
+            from auto_round.data_type import QUANT_FUNC_WITH_DTYPE
+
+            if data_type in QUANT_FUNC_WITH_DTYPE:
+                return QUANT_FUNC_WITH_DTYPE[data_type], data_type
+    if iters == 0:
         rtn_data_type = "rtn_" + dtype
         data_types = [rtn_data_type, pad_bits(rtn_data_type), pad_sym(rtn_data_type), pad_sym(pad_bits(rtn_data_type))]
         for data_type in data_types:
             from auto_round.data_type import QUANT_FUNC_WITH_DTYPE
 
+            if data_type in QUANT_FUNC_WITH_DTYPE:
+                return QUANT_FUNC_WITH_DTYPE[data_type], data_type
+
+    if group_size is not None and isinstance(group_size, tuple):
+        block_data_type = "block_" + dtype
+        data_types = [
+            block_data_type,
+            pad_bits(block_data_type),
+            pad_sym(block_data_type),
+            pad_sym(pad_bits(block_data_type)),
+        ]
+
+        from auto_round.data_type import QUANT_FUNC_WITH_DTYPE
+
+        for data_type in data_types:
             if data_type in QUANT_FUNC_WITH_DTYPE:
                 return QUANT_FUNC_WITH_DTYPE[data_type], data_type
 
@@ -130,6 +170,9 @@ def get_quant_func(dtype: str, bits: int, sym: bool, disable_opt_rtn=False) -> t
 
         if data_type in QUANT_FUNC_WITH_DTYPE:
             return QUANT_FUNC_WITH_DTYPE[data_type], data_type
+    raise ValueError(
+        f"No quantization function found for dtype={dtype}, bits={bits}, sym={sym}, group_size={group_size}"
+    )
 
 
 def round_ste(x: torch.Tensor):
@@ -220,6 +263,22 @@ def float8_e4m3fn_hpu_ste(x: torch.Tensor):
     return fp8
 
 
+def float8_e4m3fnuz_hpu_ste(x: torch.Tensor):
+    """Straight-Through Estimator (STE) for float8.
+
+    Applies a quantization and dequantization step with float8 precision while maintaining
+    gradient flow using a straight-through estimator.
+
+    Args:
+        x (torch.Tensor): Input tensor.
+
+    Returns:
+        torch.Tensor: Quantized and dequantized tensor using float8 format.
+    """
+    fp8 = ((torch.ops.hpu.cast_to_fp8_v2(x, 1.0, False, False, torch.float8_e4m3fn)[0]).to(x.dtype) - x).detach() + x
+    return fp8
+
+
 @lru_cache(None)
 def get_gaudi_fp8_ste_func():
     from auto_round.utils import is_hpex_available
@@ -235,20 +294,34 @@ def get_gaudi_fp8_ste_func():
 
 # please refer from https://github.com/vllm-project/llm-compressor/blob/
 # 29f4d5644b48e9c8ebb7e36d5be9f7c92747ceb7/src/llmcompressor/modifiers/utils/helpers.py#L11
-def update_fused_layer_global_scales(submodule: torch.nn.Module, base_name="weight"):
+def update_fused_layer_global_scales(
+    submodule: Module,
+    base_name: str = "weight",
+):
     """
-    When running NVFP4 quantization, update the global scale
-    such that q,k,v layers are treated as one tensor with the same
-    global_scale and gate_proj/up_proj layers are treated as one tensor
-    with the same global scale. This is requirement currently being set
-    by vLLM and may be removed in the future OR potentially make it
-    an optional step.
+    Update global scales for fused layers under NVFP4 quantization.
 
-    :param model: model to quantize
-    base_name: op name for fuse usage, option: weight, input
+    For attention layers:
+      - q/k/v projections share a single global scale.
+
+    For MLP layers:
+      - gate_proj and up_proj share a single global scale.
+
+    This behavior is currently required by vLLM and may become optional
+    in the future.
     """
     global_scale_name = f"{base_name}_global_scale"
-    max_value_tensor = torch.ones(1, device="cpu", dtype=torch.float32) * torch.finfo(torch.float32).max
+
+    def _collect_scales(mods: List[Module]) -> List[torch.Tensor]:
+        """Collect valid global_scale tensors from modules."""
+        scales = []
+        for m in mods:
+            if hasattr(m, global_scale_name):
+                scale = getattr(m, global_scale_name)
+                if isinstance(scale, torch.Tensor):
+                    # Normalize shape early
+                    scales.append(scale.reshape(1))
+        return scales
 
     def _is_attention_module(module: Module):
         return "attention" in module.__class__.__name__.lower() and (
@@ -257,56 +330,51 @@ def update_fused_layer_global_scales(submodule: torch.nn.Module, base_name="weig
 
     def _is_mlp_module(module: Module):
         return "mlp" in module.__class__.__name__.lower() and (
-            hasattr(module, "gate_proj") or hasattr(module, "up_proj")
+            hasattr(module, "gate_proj") and hasattr(module, "up_proj")
         )
 
+    def _update_global_scales(modules: List[Module]):
+        """Update global scales for a list of modules."""
+        scales = _collect_scales(modules)
+        if not scales:
+            return
+
+        # Move all scales to the same device before stacking
+        target_device = scales[0].device
+        scales_on_device = [s.to(target_device) for s in scales]
+        global_scale = torch.min(torch.stack(scales_on_device), dim=0).values
+
+        for proj in modules:
+            if hasattr(proj, global_scale_name):
+                # Move global_scale to the same device as the projection's current scale
+                proj_scale = getattr(proj, global_scale_name)
+                setattr(proj, global_scale_name, global_scale.clone().to(proj_scale.device))
+
+    # ---------------- Attention ----------------
     if _is_attention_module(submodule):
-        # already fused/treated as one layer
+        # Already fused
         if hasattr(submodule, "qkv_proj"):
             return
+        _update_global_scales([submodule.q_proj, submodule.k_proj, submodule.v_proj])
+        return
 
-        q_global_scale = getattr(submodule.q_proj, global_scale_name, max_value_tensor)
-        q_global_scale = max_value_tensor if q_global_scale is None else q_global_scale
-        k_global_scale = getattr(submodule.k_proj, global_scale_name, max_value_tensor)
-        k_global_scale = max_value_tensor if k_global_scale is None else k_global_scale
-        v_global_scale = getattr(submodule.v_proj, global_scale_name, max_value_tensor)
-        v_global_scale = max_value_tensor if v_global_scale is None else v_global_scale
-
-        global_scale = torch.min(
-            torch.cat(
-                (
-                    q_global_scale.reshape(1),
-                    k_global_scale.reshape(1),
-                    v_global_scale.reshape(1),
-                )
-            )
-        ).reshape([1])
-
-        if math.isclose(global_scale.data, max_value_tensor.data, rel_tol=1e-9):
-            return
-        if hasattr(submodule.q_proj, global_scale_name):
-            setattr(submodule.q_proj, global_scale_name, global_scale.clone())
-        if hasattr(submodule.k_proj, global_scale_name):
-            setattr(submodule.k_proj, global_scale_name, global_scale.clone())
-        if hasattr(submodule.v_proj, global_scale_name):
-            setattr(submodule.v_proj, global_scale_name, global_scale.clone())
-
-        del global_scale
-
+    # ---------------- MLP ----------------
     if _is_mlp_module(submodule):
-        global_scale = torch.min(
-            torch.cat(
-                (
-                    getattr(submodule.gate_proj, global_scale_name, max_value_tensor).reshape(1),
-                    getattr(submodule.up_proj, global_scale_name, max_value_tensor).reshape(1),
-                )
-            )
-        ).reshape([1])
-        if math.isclose(global_scale.data, max_value_tensor.data, rel_tol=1e-9):
-            return
-        if hasattr(submodule.gate_proj, global_scale_name):
-            setattr(submodule.gate_proj, global_scale_name, global_scale.clone())
-        if hasattr(submodule.up_proj, global_scale_name):
-            setattr(submodule.up_proj, global_scale_name, global_scale.clone())
+        _update_global_scales([submodule.gate_proj, submodule.up_proj])
 
-        del global_scale
+
+def update_block_global_scale_if_needed(block, data_type, group_size):
+    if not is_nv_fp(data_type):
+        return
+
+    from auto_round.data_type.nvfp import calculate_gparam
+
+    # Calculate block wise weight global scale
+    for _, m in block.named_modules():
+        if check_to_quantized(m) and not hasattr(m, "weight_global_scale"):
+            weight_global_scale = calculate_gparam(m.weight, group_size)
+            setattr(m, "weight_global_scale", weight_global_scale)
+
+    # Update fused layer global scales
+    for module in block.modules():
+        update_fused_layer_global_scales(module)

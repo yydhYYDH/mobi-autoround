@@ -11,48 +11,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
-
-quantization_config = {
-    "config_groups": {
-        "group_0": {
-            "input_activations": {
-                "actorder": None,
-                "block_structure": None,
-                "dynamic": True,
-                "group_size": None,
-                "num_bits": 8,
-                "observer": None,
-                "observer_kwargs": {},
-                "strategy": "token",
-                "symmetric": True,
-                "type": "int",
-            },
-            "output_activations": None,
-            "targets": ["Linear"],
-            "weights": {
-                "actorder": None,
-                "block_structure": None,
-                "dynamic": False,
-                "group_size": None,
-                "num_bits": 8,
-                "observer": "minmax",
-                "observer_kwargs": {},
-                "strategy": "channel",
-                "symmetric": True,
-                "type": "int",
-            },
-        }
-    },
-    "format": "int-quantized",
-    "global_compression_ratio": 1.5,  # not exactly correct, but a placeholder
-    "ignore": [],
-    "kv_cache_scheme": None,
-    "quant_method": "compressed-tensors",
-    "quantization_status": "compressed",
-    "provider": "auto-round",  # This is the key to indicate the model provider
-}
-
 # Copyright (c) 2023 Intel Corporation
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -70,16 +28,17 @@ quantization_config = {
 from auto_round.utils import logger
 
 
-def check_compressed_tensors_supported():  # pragma: no cover
+def check_compressed_tensors_supported(raise_error: bool = False):  # pragma: no cover
     try:
         import compressed_tensors  # noqa: F401
 
         return True
     except ImportError:
-        logger.error(
-            "Please install compressed-tensors via 'pip install compressed-tensors'" " to save as llm-compressor format"
-        )
-        exit(-1)
+        msg = "Please install compressed-tensors via 'pip install compressed-tensors' to save as llm-compressor format"
+        logger.error(msg)
+        if raise_error:
+            raise ImportError(msg) from None
+        return False
 
 
 if check_compressed_tensors_supported():
@@ -105,13 +64,16 @@ def initialize_quantization(scheme, targets=["Linear"], config_groups=None, kv_c
     config_groups = config_groups
     kv_cache_scheme = kv_cache_scheme
     ignore = ignore
-    check_compressed_tensors_supported()
+    using_mxfp4_for_mxfp8 = False
+    check_compressed_tensors_supported(raise_error=True)
     if scheme is not None and config_groups is not None:
         raise ValueError("Please specify either `scheme` or `config_groups`")
 
     if scheme is not None:
         # takes precedence over config_groups
-
+        if not is_preset_scheme(scheme) and scheme.lower() == "mxfp8":
+            scheme = "mxfp4"
+            using_mxfp4_for_mxfp8 = True  # mxfp8 is not supported.
         if isinstance(scheme, str) and is_preset_scheme(scheme):
             # attach targets to scheme
             scheme = {scheme: targets}
@@ -122,6 +84,10 @@ def initialize_quantization(scheme, targets=["Linear"], config_groups=None, kv_c
                 scheme = preset_name_to_scheme(key, scheme[key])
             else:
                 scheme = QuantizationScheme.model_validate({"targets": scheme[key], **scheme})
+            if using_mxfp4_for_mxfp8:
+                scheme.weights.num_bits = 8
+                scheme.input_activations.num_bits = 8
+                scheme.format = "mxfp8-quantized"
 
             group_name = f"group_{idx}"
             config_groups[group_name] = scheme

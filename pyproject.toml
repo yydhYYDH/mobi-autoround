@@ -1,5 +1,9 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
 [tool.codespell]
-skip = 'pyproject.toml,.azure-pipelines/scripts/codeScan/codespell/autoround_dict.txt'
+skip = 'pyproject.toml,.azure-pipelines/scripts/codeScan/codespell/autoround_dict.txt,auto_round_extension/ark/*'
 ignore-words = ".azure-pipelines/scripts/codeScan/codespell/autoround_dict.txt"
 
 [tool.isort]
@@ -14,11 +18,15 @@ line-length = 120
 [tool.typos]
 [tool.typos.files]
 extend-exclude = [
-    ".azure-pipelines/scripts/codeScan/codespell/autoround_dict.txt"
+    ".azure-pipelines/scripts/codeScan/codespell/autoround_dict.txt",
+    ".azure-pipelines/scripts/cuda_unit_test/runpod_manager.py",
+    "auto_round_extension/ark"
 ]
 [tool.typos.default.extend-words]
+ba = "ba"
 ue = "ue"
 endianess = "endianess"
+thw = "thw"
 
 [tool.ruff]
 # Exclude a variety of commonly ignored directories.
@@ -49,6 +57,7 @@ exclude = [
     "node_modules",
     "site-packages",
     "venv",
+    "auto_round/export/export_to_gguf/conversion",
 ]
 
 # Same as Black.
@@ -73,6 +82,7 @@ ignore = [
     "F401", # {name} imported but unused
     "F403", # from {name} import * used; unable to detect undefined names
     "F841", # Local variable is assigned to but never used{name}
+    "FURB171", # Membership test against single-item container
 ]
 
 # Allow fix for all enabled rules (when `--fix`) is provided.

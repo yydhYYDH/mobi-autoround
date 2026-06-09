@@ -17,10 +17,11 @@ from typing import Union
 
 import torch
 import torch.nn as nn
+from packaging.version import Version
 from tqdm import tqdm
 from transformers.pytorch_utils import Conv1D
 
-from auto_round.export.export_to_autoround import AutoRoundFormat
+from auto_round.formats import AutoRoundExportFormat
 from auto_round.inference.backend import (
     BackendInfos,
     dynamic_import_inference_linear,
@@ -30,20 +31,24 @@ from auto_round.inference.backend import (
 )
 from auto_round.inference.utils import _expand_regex_config
 from auto_round.logger import logger
+from auto_round.modeling.unfused_moe import apply_modeling_patch
 from auto_round.schemes import QuantizationScheme
-from auto_round.special_model_handler import _handle_moe_model
+from auto_round.special_model_handler import update_module
 from auto_round.utils import (
     SUPPORTED_LAYER_TYPES,
+    apply_checkpoint_conversion_mapping,
     check_start_with_block_name,
     check_to_quantized,
     find_matching_blocks,
     get_block_names,
+    get_checkpoint_conversion_mapping,
     get_module,
     is_hpex_available,
+    is_transformers_version_greater_or_equal_5,
     set_module,
 )
 
-supported_devices = ("cpu", "hpu", "xpu", "cuda")
+supported_devices = ("cpu", "hpu", "xpu", "cuda", "mps")
 
 
 def flatten_list(nested_list):
@@ -87,6 +92,9 @@ def get_keys_to_not_convert(model):
     # Create a copy of the model and tie the weights, then
     # check if it contains tied weights
     tied_model = deepcopy(model)  # this has 0 cost since it is done inside `init_empty_weights` context manager`
+    if not hasattr(tied_model, "tie_weights") and not hasattr(model, "get_output_embeddings"):
+        return []  # not a LLM model, could be a diffusers model
+
     tied_model.tie_weights()
 
     tied_params = find_tied_parameters(tied_model)
@@ -169,9 +177,62 @@ def get_available_devices():
     if hasattr(torch, "xpu") and torch.xpu.is_available():
         devices.append("xpu")
 
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        devices.append("mps")
+
     devices.append("cpu")  # Always available
 
     return devices
+
+
+def _remap_paths_for_text_model(model, quant_block_list, extra_config):
+    """Remap quantization paths when a composite model checkpoint is loaded as its text sub-model.
+
+    Uses Transformers' conversion_mapping rules (WeightRenaming, PrefixChange, etc.)
+    to fix path mismatches. Returns (remapped_block_list, remapped_extra_config).
+    """
+    try:
+        from transformers.conversion_mapping import get_checkpoint_conversion_mapping
+    except ImportError:
+        return quant_block_list, extra_config
+
+    model_type = getattr(getattr(model, "config", None), "model_type", None)
+    if model_type is None:
+        return quant_block_list, extra_config
+
+    mapping = get_checkpoint_conversion_mapping(model_type)
+
+    # For composite models (e.g. VLMs), the composite model_type may not have a mapping,
+    # but the text sub-model type does.
+    if not mapping:
+        text_config = getattr(getattr(model, "config", None), "text_config", None)
+        text_model_type = getattr(text_config, "model_type", None)
+        if text_model_type:
+            mapping = get_checkpoint_conversion_mapping(text_model_type)
+
+    if not mapping:
+        return quant_block_list, extra_config
+
+    # Accept any mapping type that has source_patterns and target_patterns
+    renamings = [r for r in mapping if hasattr(r, "source_patterns") and hasattr(r, "target_patterns")]
+    if not renamings:
+        return quant_block_list, extra_config
+
+    def remap(path):
+        for r in renamings:
+            for src, tgt in zip(r.source_patterns, r.target_patterns):
+                new_path = re.sub(src, tgt, path)
+                if new_path != path:
+                    return new_path
+        return path
+
+    new_block_list = [remap(b) for b in quant_block_list]
+    new_extra_config = {remap(k): v for k, v in extra_config.items()} if extra_config else extra_config
+
+    if new_block_list != quant_block_list:
+        logger.info(f"Remapped block_name_to_quantize: {quant_block_list} -> {new_block_list}")
+
+    return new_block_list, new_extra_config
 
 
 def get_layer_config(model, quantization_config):
@@ -209,6 +270,8 @@ def get_layer_config(model, quantization_config):
     act_data_type = getattr(quantization_config, "act_data_type", None)
     act_dynamic = getattr(quantization_config, "act_dynamic", False)
 
+    rotation_config = getattr(quantization_config, "rotation_config", None)
+
     default_quant_scheme = QuantizationScheme(
         bits=bits,
         group_size=group_size,
@@ -219,11 +282,35 @@ def get_layer_config(model, quantization_config):
         act_sym=act_sym,
         act_data_type=act_data_type,
         act_dynamic=act_dynamic,
+        rotation_config=rotation_config,
     )
 
     # Determine the quantization block list
+    checkpoint_conversion_mapping = get_checkpoint_conversion_mapping(model)
+
+    # Determine whether to apply the conversion mapping.
+    # If the model's module paths match the source patterns of the mapping, the model is
+    # a composite model (e.g., VLM loaded via AutoModelForImageTextToText) whose paths are
+    # already in checkpoint namespace — remapping would incorrectly alter them.
+    # Only when the model is loaded as a text sub-model (e.g., via AutoModelForCausalLM)
+    # do its paths differ from checkpoint namespace and require remapping.
+    _should_remap = bool(checkpoint_conversion_mapping) and not any(
+        re.match(src, name) for name, _ in model.named_modules() for src in checkpoint_conversion_mapping
+    )
+
     quant_block_list = getattr(quantization_config, "quant_block_list", None)
-    if quant_block_list is None:
+    if quant_block_list is not None:
+        # Handle nested list format: [[block1, block2, ...], ...] -> [prefix1, ...]
+        if quant_block_list and isinstance(quant_block_list[0], (list, tuple)):
+            for i in range(len(quant_block_list)):
+                quant_block_list[i] = (
+                    apply_checkpoint_conversion_mapping(
+                        os.path.commonprefix(quant_block_list[i]).rstrip("."), checkpoint_conversion_mapping
+                    )
+                    if _should_remap
+                    else os.path.commonprefix(quant_block_list[i]).rstrip(".")
+                )
+    elif quant_block_list is None:
         to_quant_block_names = getattr(quantization_config, "block_name_to_quantize", None)  # Prioritize this parameter
         if to_quant_block_names is None:
             to_quant_block_names = getattr(quantization_config, "to_quant_block_names", None)
@@ -239,6 +326,11 @@ def get_layer_config(model, quantization_config):
             # Speed up the matching
             for i in range(len(quant_block_list)):
                 quant_block_list[i] = os.path.commonprefix(quant_block_list[i]).rstrip(".")
+        if _should_remap:
+            for i in range(len(quant_block_list)):
+                quant_block_list[i] = apply_checkpoint_conversion_mapping(
+                    quant_block_list[i], checkpoint_conversion_mapping
+                )
 
     # Get layer names that will be quantized
     layer_names = []
@@ -250,6 +342,25 @@ def get_layer_config(model, quantization_config):
 
     # Load extra configuration if available
     extra_config = getattr(quantization_config, "extra_config", {})
+
+    # Remap extra_config keys using conversion mapping (e.g. composite VLM paths to text sub-model paths)
+    if _should_remap and extra_config:
+        remapped_extra_config = {}
+        for key, value in extra_config.items():
+            new_key = apply_checkpoint_conversion_mapping(key, checkpoint_conversion_mapping)
+            remapped_extra_config[new_key] = value
+        extra_config = remapped_extra_config
+
+    # When a composite model (e.g. VLM) is loaded as its text sub-model via AutoModelForCausalLM,
+    # block_name_to_quantize may still reference composite-level paths (e.g. "model.language_model.layers")
+    # while the actual module paths are "model.layers". Use conversion_mapping to remap if no layers matched.
+    if not layer_names and quant_block_list:
+        quant_block_list, extra_config = _remap_paths_for_text_model(model, quant_block_list, extra_config)
+        for n, m in model.named_modules():
+            if type(m) not in SUPPORTED_LAYER_TYPES:
+                continue
+            if check_start_with_block_name(n, quant_block_list):
+                layer_names.append(n)
 
     # Process GPTQ format: identify modules that should be quantized
     if getattr(quantization_config, "modules_in_block_to_quantize", None):
@@ -362,7 +473,7 @@ def _replace_by_quant_layers(
         logger.debug(f"{layer_name}: {layer_backend} backend is used")
 
         # Create and replace layer
-        new_layer = _create_quant_layer(layer, layer_backend, config, in_features, out_features)
+        new_layer = _create_quant_layer(layer, layer_backend, config, in_features, out_features, packing_format)
         set_module(module, layer_name, new_layer)
 
     return used_backends
@@ -389,19 +500,53 @@ def _import_exllamav2_kernels():
         logger.warning_once("try to fallback to other autogptq backends for now")
 
 
-def _create_quant_layer(layer, layer_backend, config, in_features, out_features):
+def _create_quant_layer(layer, layer_backend, config, in_features, out_features, packing_format=None):
     """Creates a quantized layer using the appropriate class."""
-    QuantLinear = dynamic_import_inference_linear(layer_backend, config)
+    QuantLinear = dynamic_import_inference_linear(layer_backend, config, packing_format=packing_format)
     bias = layer.bias is not None
 
-    # Special handling for AWQ layers
-    from auto_round_extension.qbits.qbits_awq import QuantLinear as QBitsAWQQuantLinear
+    # MLX backend with MLX packing format (native MLX checkpoint)
+    if "mlx" in layer_backend and (packing_format is None or "mlx" in packing_format):
+        return QuantLinear(
+            bits=config["bits"],
+            group_size=config["group_size"],
+            infeatures=in_features,
+            outfeatures=out_features,
+            bias=bias,
+        )
 
-    if "awq" in layer_backend and isinstance(QuantLinear, QBitsAWQQuantLinear):
+    if "auto_round_kernel" in layer_backend:
+        return QuantLinear(
+            bits=config["bits"],
+            group_size=config["group_size"],
+            sym=config["sym"],
+            in_features=in_features,
+            out_features=out_features,
+            bias=bias,
+            weight_dtype=layer.weight.dtype,
+        )
+    if (
+        "awq" in layer_backend
+        and f"{QuantLinear.__module__}.{QuantLinear.__class__.__name__}" == "auto_round_kernel.qlinear.QuantLinearAWQ"
+    ):
         return QuantLinear.from_linear(
             layer, config["bits"], config["group_size"], init_only=True, has_zero_points=not config["sym"]
         )
+    elif "awq" in layer_backend and "gptqmodel" in layer_backend:
+        # gptqmodel AWQ QuantLinear — This matches the approach used
+        # by transformers' replace_with_awq_linear().
+        return QuantLinear(
+            bits=config["bits"],
+            group_size=config["group_size"],
+            desc_act=False,
+            sym=config["sym"],
+            in_features=in_features,
+            out_features=out_features,
+            bias=bias,
+            register_buffers=True,
+        )
     elif "awq" in layer_backend:
+        # autoawq WQLinear_GEMM
         return QuantLinear.from_linear(layer, config["bits"], config["group_size"], init_only=True)
     elif "gptqmodel" in layer_backend:
         return QuantLinear(
@@ -414,10 +559,11 @@ def _create_quant_layer(layer, layer_backend, config, in_features, out_features)
             bias=bias,
         )
     elif (
-        AutoRoundFormat.FP8_STATIC.value in layer_backend
-        or AutoRoundFormat.MXFP8.value in layer_backend
-        or AutoRoundFormat.MXFP4.value in layer_backend
-        or AutoRoundFormat.NVFP4.value in layer_backend
+        AutoRoundExportFormat.FP8_STATIC.value in layer_backend
+        or AutoRoundExportFormat.MXFP8.value in layer_backend
+        or AutoRoundExportFormat.MXFP4.value in layer_backend
+        or AutoRoundExportFormat.NVFP4.value in layer_backend
+        or AutoRoundExportFormat.MXINT4.value in layer_backend
     ):
         return QuantLinear.from_original(config, layer)
 
@@ -458,11 +604,94 @@ def infer_target_device(device_map: Union[dict, int, str, None] = None) -> str:
     return get_available_devices()[0]
 
 
+def convert_gptq_v1_to_v2_format(model: nn.Module):
+    """Convert gptq v1 to v2 format to ensure compatible with gptqmodel:exllamav2 backend."""
+    import gptqmodel  # pylint: disable=E0401
+
+    if Version(gptqmodel.__version__) >= Version("7.0.0"):
+        from gptqmodel.nn_modules.qlinear.exllamav2 import ExllamaV2Linear  # pylint: disable=E0401
+
+        ExllamaV2QuantLinear = ExllamaV2Linear  # pylint: disable=E0401
+    else:
+        from gptqmodel.nn_modules.qlinear.exllamav2 import ExllamaV2QuantLinear  # pylint: disable=E0401
+
+    for n, m in model.named_modules():
+        if isinstance(m, ExllamaV2QuantLinear):
+            if hasattr(m, "qzeros") and m.qzeros is not None and m.qzeros.dtype == torch.int32 and m.bits == 4:
+                m.qzeros += 0b00010001000100010001000100010001
+                logger.warning_once("Converting gptq v1 to v2 format")
+
+
+def _maybe_convert_gptq_to_mlx(model: nn.Module, used_backends: list[str]) -> None:
+    """On macOS with MLX available, convert GPTQ-format QuantLinear layers to MLX QuantLinearMLX.
+
+    This is the MLX equivalent of the ARK post_init step: when an MLX backend was
+    selected but the checkpoint layers were materialized in GPTQ packing format, we
+    re-pack them into the MLX format so that ``mx.quantized_matmul`` can be used for
+    hardware-accelerated inference on Apple Silicon. All conversion logic lives in
+    :meth:`QuantLinearMLX.from_gptq`.
+    """
+    import platform
+
+    if platform.system() != "Darwin":
+        return
+
+    # Only run if an MLX-related backend was selected for some layer.
+    if not any("mlx" in b for b in used_backends):
+        return
+
+    try:
+        import mlx.core as mx  # noqa: F401
+    except ImportError:
+        logger.debug("MLX not installed, skipping GPTQ-to-MLX conversion")
+        return
+
+    from auto_round_extension.mlx.qlinear_mlx import QuantLinearMLX
+
+    # Collect GPTQ-style layers that need re-packing into MLX format.
+    layers = []
+    for name, module in model.named_modules():
+        if not hasattr(module, "QUANT_TYPE"):
+            continue
+        if getattr(module, "QUANT_TYPE", None) == "mlx":
+            continue
+        if not hasattr(module, "qweight"):
+            continue
+        layers.append((name, module))
+
+    if not layers:
+        return
+
+    # Get sym flag from model config (once, outside loop)
+    quant_config = getattr(model.config, "quantization_config", {})
+    if hasattr(quant_config, "to_dict"):
+        quant_config = quant_config.to_dict()
+    sym = quant_config.get("sym", False)
+
+    converted = 0
+    skipped = 0
+    for name, module in tqdm(layers, desc="repacking to MLX format", total=len(layers), leave=True):
+        try:
+            mlx_layer = QuantLinearMLX.from_gptq(module, sym=sym)
+            set_module(model, name, mlx_layer)
+            converted += 1
+
+        except Exception as e:
+            logger.warning(f"Failed to convert layer '{name}' to MLX format: {e}")
+            skipped += 1
+            continue
+
+    if converted > 0:
+        logger.info(f"Auto-converted {converted} GPTQ layers to MLX format for Apple Silicon acceleration")
+    if skipped > 0:
+        logger.warning(f"Skipped {skipped} layers during GPTQ-to-MLX conversion")
+
+
 def post_init(model: torch.nn.Module, used_backends: list[str]) -> None:
     """Performs post-initialization for different quantization backends.
 
     This function handles backend-specific post-init steps, including AutoGPTQ,
-    GPTQModel, IPEX/ITREx layers, and ExLLaMAv2 kernels. It also ensures the
+    GPTQModel, and ExLLaMAv2 kernels. It also ensures the
     model's data type is compatible with all used backends.
 
     Args:
@@ -470,11 +699,14 @@ def post_init(model: torch.nn.Module, used_backends: list[str]) -> None:
         used_backends (List[str]): List of backend names used for quantization.
 
     """
+    from auto_round.utils.common import monkey_patch_model
+
+    monkey_patch_model(model)
+
     need_autogptq_init = False
     need_gptqmodel_init = False
-    need_ipex_itrex_init = False
+    need_ark_init = False
     used_gptq_exllamav2 = False
-
     # Determine which backends require post-init
     for backend in used_backends:
         if backend.startswith("auto_gptq"):
@@ -483,8 +715,8 @@ def post_init(model: torch.nn.Module, used_backends: list[str]) -> None:
                 used_gptq_exllamav2 = True
         elif backend.startswith("gptqmodel"):
             need_gptqmodel_init = True
-        elif backend.startswith(("ipex", "qbit")):
-            need_ipex_itrex_init = True
+        elif backend.startswith("auto_round_kernel"):
+            need_ark_init = True
 
     # AutoGPTQ post-init
     if need_autogptq_init:
@@ -494,16 +726,34 @@ def post_init(model: torch.nn.Module, used_backends: list[str]) -> None:
 
     # GPTQModel post-init
     if need_gptqmodel_init:
+        from gptqmodel import __version__ as gptqmodel_version  # pylint: disable=E0401
         from gptqmodel.utils.model import hf_gptqmodel_post_init as gptq_post_init  # pylint: disable=E0401
+        from packaging import version
 
-        model = gptq_post_init(model, use_act_order=False)
+        packing_format = None
+        if hasattr(model, "config") and hasattr(model.config, "quantization_config"):
+            quant_cfg = model.config.quantization_config
+            if hasattr(quant_cfg, "packing_format"):
+                packing_format = quant_cfg.packing_format
 
-    # IPEX/ITREx post-init
-    if need_ipex_itrex_init:
+        if packing_format == "auto_round:gptq":
+            # v1: auto_round:gptq; v2: auto_round:gptqmodel
+            convert_gptq_v1_to_v2_format(model)  # Handle qzero layers if present
+        if version.parse(gptqmodel_version) <= version.parse("5.6.0"):
+            model = gptq_post_init(model, use_act_order=False)
+        else:
+            # for new version of gptqmodel, use validate_once to import kernels
+            for n, m in model.named_modules():
+                if hasattr(m, "validate_once"):
+                    m.validate_once()
+            model = gptq_post_init(model, use_act_order=False)
+
+    # ARK post-init
+    if need_ark_init:
         message = "repacking to CPU/XPU format"
-        layers = []  ## ipex post_init  will add one more layer
+        layers = []  ## ark post_init  will add one more layer
         for n, m in model.named_modules():
-            if hasattr(m, "QUANT_TYPE") and ("qbits" in m.QUANT_TYPE or "ipex" in m.QUANT_TYPE):
+            if hasattr(m, "QUANT_TYPE") and "ark" in m.QUANT_TYPE:
                 layers.append(m)
 
         for layer in tqdm(layers, desc=message, total=len(layers), leave=True):
@@ -512,6 +762,9 @@ def post_init(model: torch.nn.Module, used_backends: list[str]) -> None:
     # ExLLaMAv2 kernels
     if used_gptq_exllamav2:
         _import_exllamav2_kernels()
+
+    # On macOS (Apple Silicon), auto-convert GPTQ layers to MLX for faster inference
+    _maybe_convert_gptq_to_mlx(model, used_backends)
 
     # Determine common data type across backends
     data_types = [set(BackendInfos[b].compute_dtype) for b in used_backends]
@@ -529,6 +782,31 @@ def post_init(model: torch.nn.Module, used_backends: list[str]) -> None:
         if target_dtype:
             model = model.to(target_dtype)
             logger.warning(f"Forced model to {target_dtype}")
+
+    # Rebuild SpinQuant online rotations after weights are loaded.
+    # Buffers were pre-registered in convert_hf_model() and populated by
+    # HuggingFace's state_dict loader. Now rebuild online rotations
+    # (forward patching + R3 monkeypatch) via the generic dispatch.
+    from auto_round.algorithms.transforms import rebuild_rotation_if_needed
+
+    rebuild_rotation_if_needed(model)
+
+
+def disable_moe_conversion_mapping(model):
+    """Disables MoE-specific checkpoint conversion mappings to prevent unintended weight merging."""
+    from transformers.conversion_mapping import (
+        get_checkpoint_conversion_mapping,
+        register_checkpoint_conversion_mapping,
+    )
+    from transformers.core_model_loading import WeightRenaming
+
+    model_type = getattr(model.config, "model_type", None)
+    if model_type is not None:
+        conversions = get_checkpoint_conversion_mapping(model_type)
+        if conversions is not None:
+            # Keep only WeightRenaming, skip WeightConverter (MoE merge operations)
+            filtered = [c for c in conversions if isinstance(c, WeightRenaming)]
+            register_checkpoint_conversion_mapping(model_type, mapping=filtered, overwrite=True)
 
 
 def convert_hf_model(model: nn.Module, target_device: str = "cpu") -> tuple[nn.Module, list]:
@@ -551,6 +829,8 @@ def convert_hf_model(model: nn.Module, target_device: str = "cpu") -> tuple[nn.M
         NotImplementedError: If the GPTQ model uses an unsupported `g_idx`.
         ValueError: If quantization backend is not properly specified.
     """
+    if is_transformers_version_greater_or_equal_5():
+        disable_moe_conversion_mapping(model)
     quantization_config = model.config.quantization_config
 
     # Check desc_act + static_groups
@@ -582,13 +862,44 @@ def convert_hf_model(model: nn.Module, target_device: str = "cpu") -> tuple[nn.M
         packing_format = "auto_round:auto_awq"
     elif packing_format == "auto_round:gptq":
         packing_format = "auto_round:auto_gptq"
-
-    # Preprocess model before replace layers
-    model = _handle_moe_model(model)
+    elif packing_format in ("mlx", "auto_round:mlx"):
+        pass  # keep as-is for MLX backend selection
+    is_applied = apply_modeling_patch(model)
+    if not is_applied:
+        # Preprocess model before replace layers
+        model = update_module(model, cleanup_original=True)
 
     # Replace layers with quantized versions
     layer_configs = get_layer_config(model, quantization_config)
     used_backends = _replace_by_quant_layers(model, layer_configs, backend, target_device, packing_format)
+
+    rotation_config = getattr(quantization_config, "rotation_config", None)
+    if rotation_config is not None and rotation_config:
+        from auto_round.algorithms.transforms.rotation.apply import apply_rotation_transform
+        from auto_round.algorithms.transforms.rotation.config import RotationConfig
+
+        # apply forward hook
+        act_rotation_config = RotationConfig(
+            block_size=rotation_config["block_size"],
+            hadamard_type=rotation_config["hadamard_type"],
+        )  # apply to activation
+        model, _ = apply_rotation_transform(
+            model,
+            act_rotation_config,
+            location="input",
+            desc="Register pre forward hook for hadamard transform",
+            data_type=quantization_config.data_type,
+        )
+
+    # Pre-register rotation buffers on QuantLinear modules so HuggingFace's
+    # state_dict loader can populate them from safetensors.
+    # Uses generic dispatch — supports SpinQuant and future rotation methods.
+    try:
+        from auto_round.algorithms.transforms import preregister_rotation_buffers
+
+        preregister_rotation_buffers(model, quantization_config)
+    except Exception as e:
+        logger.warning(f"Failed to pre-register rotation buffers: {e}")
 
     # Suggest a better backend if available
     if backend == "auto":

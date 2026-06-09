@@ -13,10 +13,201 @@
 # limitations under the License.
 import json
 import os
+import shutil
 
+import torch
 import torch.nn as nn
 
-from auto_round.utils import copy_python_files_from_model_cache, logger, unsupported_meta_device
+import auto_round.envs as envs
+from auto_round.utils import (
+    copy_missing_tensors_from_source,
+    copy_python_files_from_model_cache,
+    logger,
+    unsupported_meta_device,
+)
+
+
+def _save_model_configs(model: nn.Module, save_dir: str) -> None:
+    if hasattr(model, "config") and model.config is not None:
+        try:
+            model.config.save_pretrained(save_dir)
+        except (KeyError, TypeError):
+            # Some third-party configs (e.g. qwen-tts) fail with use_diff=True
+            # due to missing keys in recursive_diff_dict. Fall back to full config.
+            import json
+
+            config_path = os.path.join(save_dir, "config.json")
+            with open(config_path, "w", encoding="utf-8") as f:
+                f.write(model.config.to_json_string(use_diff=False))
+
+    if hasattr(model, "generation_config") and model.generation_config is not None:
+        model.generation_config.save_pretrained(save_dir)
+
+
+def _state_dict_has_meta_tensor(model: nn.Module) -> bool:
+    for tensor in model.state_dict().values():
+        if isinstance(tensor, torch.Tensor) and tensor.device.type == "meta":
+            return True
+    return False
+
+
+def is_immediate_saving_mode(model: nn.Module, serialization_dict: dict = None) -> bool:
+    """Determine if the model was saved via ShardWriter (immediate saving mode).
+
+    Resolution order:
+      1. CompressContext singleton (authoritative at export time).
+      2. Meta-tensor heuristics (ShardWriter offloads weights to meta device).
+    """
+    from auto_round.context.compress import CompressContext
+
+    if CompressContext in CompressContext._instances:
+        if CompressContext._instances[CompressContext].is_immediate_saving:
+            return True
+    if unsupported_meta_device(model):
+        return True
+    if _state_dict_has_meta_tensor(model):
+        return True
+    return False
+
+
+def is_local_pipeline_model_dir(model_dir: str) -> bool:
+    if not model_dir or not os.path.isdir(model_dir):
+        return False
+    return os.path.isfile(os.path.join(model_dir, "model_index.json"))
+
+
+def is_remote_pipeline_model_dir(model_dir: str) -> bool:
+    if not model_dir or os.path.isdir(model_dir):
+        return False
+    try:
+        from huggingface_hub import list_repo_files
+
+        return "model_index.json" in list_repo_files(model_dir)
+    except Exception:
+        return False
+
+
+def is_pipeline_model_dir(model_dir: str) -> bool:
+    return is_local_pipeline_model_dir(model_dir) or is_remote_pipeline_model_dir(model_dir)
+
+
+def _resolve_pipeline_source_dir(model: nn.Module) -> str | None:
+    candidates = [
+        getattr(model, "name_or_path", None),
+        getattr(getattr(model, "config", None), "_name_or_path", None),
+        getattr(getattr(model, "config", None), "name_or_path", None),
+    ]
+    for candidate in candidates:
+        if isinstance(candidate, str) and is_pipeline_model_dir(candidate):
+            return candidate
+    return None
+
+
+def _resolve_model_source_dir(model: nn.Module) -> str | None:
+    candidates = [
+        getattr(model, "name_or_path", None),
+        getattr(getattr(model, "config", None), "_name_or_path", None),
+        getattr(getattr(model, "config", None), "name_or_path", None),
+    ]
+    for candidate in candidates:
+        if isinstance(candidate, str) and candidate:
+            return candidate
+    return None
+
+
+def _copy_pipeline_artifact(model_dir: str, relative_path: str, output_dir: str) -> None:
+    target_path = os.path.join(output_dir, relative_path)
+    os.makedirs(os.path.dirname(target_path), exist_ok=True)
+    if is_local_pipeline_model_dir(model_dir):
+        source_path = os.path.join(model_dir, relative_path)
+    else:
+        from huggingface_hub import hf_hub_download
+
+        source_path = hf_hub_download(model_dir, relative_path)
+    shutil.copy2(source_path, target_path)
+
+
+def _copy_pipeline_artifacts(source_dir: str, output_dir: str, exclude_components: set[str] | None = None):
+    exclude_components = exclude_components or set()
+    os.makedirs(output_dir, exist_ok=True)
+
+    model_index_path = os.path.join(source_dir, "model_index.json") if is_local_pipeline_model_dir(source_dir) else None
+    if model_index_path:
+        with open(model_index_path, "r", encoding="utf-8") as f:
+            model_index = json.load(f)
+    else:
+        from huggingface_hub import hf_hub_download, list_repo_files
+
+        with open(hf_hub_download(source_dir, "model_index.json"), "r", encoding="utf-8") as f:
+            model_index = json.load(f)
+
+    component_dirs = [k for k, v in model_index.items() if not k.startswith("_") and isinstance(v, list)]
+    is_local = is_local_pipeline_model_dir(source_dir)
+
+    # Copy root-level files
+    if is_local:
+        for name in os.listdir(source_dir):
+            src = os.path.join(source_dir, name)
+            if os.path.isfile(src) and (
+                name in ("model_index.json", ".gitattributes") or name.lower().startswith(("readme", "license"))
+            ):
+                shutil.copy2(src, os.path.join(output_dir, name))
+    else:
+        all_files = list(list_repo_files(source_dir))
+        for name in all_files:
+            if "/" not in name and (
+                name in ("model_index.json", ".gitattributes") or name.lower().startswith(("readme", "license"))
+            ):
+                _copy_pipeline_artifact(source_dir, name, output_dir)
+
+    # Copy component directories
+    for component_name in component_dirs:
+        if component_name in exclude_components:
+            continue
+        if is_local:
+            src = os.path.join(source_dir, component_name)
+            dst = os.path.join(output_dir, component_name)
+            if os.path.isdir(src):
+                shutil.copytree(src, dst, dirs_exist_ok=True)
+        else:
+            prefix = f"{component_name}/"
+            for f in all_files:
+                if f.startswith(prefix):
+                    _copy_pipeline_artifact(source_dir, f, output_dir)
+
+
+def resolve_pipeline_export_layout(model: nn.Module, output_dir: str) -> tuple[str, str, bool]:
+    model_component = getattr(model, "_autoround_pipeline_subfolder", None)
+    if model_component is None:
+        return output_dir, output_dir, False
+
+    source_dir = _resolve_pipeline_source_dir(model)
+    processor_component = None
+    if source_dir is not None:
+        try:
+            model_index_path = (
+                os.path.join(source_dir, "model_index.json") if is_local_pipeline_model_dir(source_dir) else None
+            )
+            if model_index_path:
+                with open(model_index_path, "r", encoding="utf-8") as f:
+                    model_index = json.load(f)
+            else:
+                from huggingface_hub import hf_hub_download
+
+                with open(hf_hub_download(source_dir, "model_index.json"), "r", encoding="utf-8") as f:
+                    model_index = json.load(f)
+            if "processor" in model_index and isinstance(model_index["processor"], list):
+                processor_component = "processor"
+            excluded = {model_component}
+            if processor_component:
+                excluded.add(processor_component)
+            _copy_pipeline_artifacts(source_dir, output_dir, exclude_components=excluded)
+        except Exception as e:
+            logger.warning("Failed to copy pipeline artifacts from %s: %s", source_dir, e)
+
+    model_output_dir = os.path.join(output_dir, model_component)
+    processor_output_dir = os.path.join(output_dir, processor_component) if processor_component else output_dir
+    return model_output_dir, processor_output_dir, True
 
 
 def save_model(
@@ -26,6 +217,7 @@ def save_model(
     safe_serialization: bool = True,
     dtype=None,
     config_file="quantization_config.json",
+    immediate_saving: bool = False,
 ):
     """Save model state dict and configs.
 
@@ -45,36 +237,61 @@ def save_model(
             </Tip>
         safe_serialization (`bool`, defaults to `True`):
             Whether to save the model using `safetensors` or the traditional PyTorch way (that uses `pickle`).
+        immediate_saving (`bool`, defaults to `False`):
+            When True, weights were already saved by ShardWriter during quantization.
+            Only configs and metadata will be saved; weight saving is skipped.
     """
     os.makedirs(save_dir, exist_ok=True)
-    if unsupported_meta_device(model):
-        if hasattr(model, "config") and model.config is not None:
-            model.config.save_pretrained(save_dir)
 
-        if hasattr(model, "generation_config") and model.generation_config is not None:
-            model.generation_config.save_pretrained(save_dir)
+    if immediate_saving:
+        logger.info("Immediate saving mode: weights already saved by ShardWriter, saving configs only.")
+        _save_model_configs(model, save_dir)
     else:
         try:
             model.save_pretrained(save_dir, max_shard_size=max_shard_size, safe_serialization=safe_serialization)
-        except ValueError as e:
-            if hasattr(model, "generation_config"):
-                setattr(model.generation_config, "do_sample", True)
-            model.save_pretrained(save_dir, max_shard_size=max_shard_size, safe_serialization=safe_serialization)
+        except (KeyError, TypeError) as e:
+            # Some third-party configs fail during config serialization in save_pretrained.
+            # Fall back to saving weights separately + config without diff.
+            logger.warning("model.save_pretrained failed (%s), falling back to manual save.", e)
+            from safetensors.torch import save_file
+
+            state_dict = model.state_dict()
+            save_file(state_dict, os.path.join(save_dir, "model.safetensors"))
+            _save_model_configs(model, save_dir)
+
+    source_dir = _resolve_model_source_dir(model)
+
+    # Allow disabling copy_missing_tensors_from_source via env var AR_DISABLE_COPY_MTP_WEIGHTS, default enabled
+    if not envs.AR_DISABLE_COPY_MTP_WEIGHTS:
+        try:
+            if source_dir is not None:
+                copy_missing_tensors_from_source(
+                    source_dir=source_dir,
+                    target_dir=save_dir,
+                )
+        except Exception as e:
+            logger.warning("Skipping copy of missing tensors from source checkpoint due to error: %s", e)
 
     config_path = os.path.join(save_dir, "config.json")
     if dtype is not None and dtype != model.dtype and os.path.exists(os.path.join(save_dir, "config.json")):
         with open(config_path, "r") as file:
             data = json.load(file)
-        data["torch_dtype"] = str(dtype).split(".")[-1]
+        dtype_str = str(dtype).split(".")[-1]
+        data["torch_dtype"] = dtype_str
+        # Also update 'dtype' field if present (transformers >= 4.57) for consistency
+        if "dtype" in data:
+            data["dtype"] = dtype_str
         with open(config_path, "w") as file:
             json.dump(data, file, indent=2)
+
     config_file = "quantization_config.json"
     if hasattr(model, "config") and hasattr(model.config, "quantization_config"):
         with open(os.path.join(save_dir, config_file), "w", encoding="utf-8") as f:
             json.dump(model.config.quantization_config, f, indent=2)
 
     try:
-        copy_python_files_from_model_cache(model, save_dir)
+        if source_dir is not None:
+            copy_python_files_from_model_cache(model, save_dir)
     except Exception as e:
         logger.warning("Skipping source model Python file copy due to error: %s", e)
 
@@ -93,68 +310,9 @@ def get_autogptq_packing_qlinear(backend, bits=4, group_size=128, sym=False):
     Returns:
         class: The dynamically imported QuantLinear class configured according to the specified parameters.
     """
-    use_triton = True
-    if bits not in [2, 4, 8]:
-        use_triton = False
-    disable_exllamav2 = True
-    disable_exllamav1 = False
-    disable_marlin = True
-    use_qigen = False
-    if "qigen" in backend:
-        use_triton = False
-        use_qigen = True
-    elif "triton" in backend:
-        use_triton = True
-    elif "marlin" in backend and sym:
-        use_triton = False
-        disable_marlin = False
-    elif "exllama" in backend:  ##need v1 code to export
-        use_triton = True  ##same with triton
-        disable_marlin = True
-    elif "cuda" in backend:
-        use_triton = False
-        disable_marlin = True
-        disable_exllamav2 = True
-        disable_exllamav1 = True
-    if use_triton:
-        from auto_round.export.export_to_autogptq.qlinear_triton import QuantLinear
 
-        return QuantLinear
-    try:
-        import auto_gptq  # pylint: disable=E0401
-    except:
-        logger.error(f"please install auto_gptq via 'pip install auto-gptq' to support exporting to {backend}")
-        exit()
+    from auto_round_extension.torch.qlinear_torch_zp import QuantLinear
 
-    from auto_gptq.utils.import_utils import dynamically_import_QuantLinear  # pylint: disable=E0401
-
-    from auto_round.utils.common import get_library_version
-
-    version = get_library_version("auto_gptq")
-    from packaging.version import Version
-
-    if Version(version) < Version("0.7.2"):
-        QuantLinear = dynamically_import_QuantLinear(
-            use_triton=use_triton,
-            desc_act=False,
-            group_size=group_size,
-            bits=bits,
-            disable_exllama=disable_exllamav1,
-            disable_exllamav2=disable_exllamav2,
-            use_qigen=use_qigen,
-            disable_marlin=disable_marlin,
-        )
-    else:
-        QuantLinear = dynamically_import_QuantLinear(  # pylint: disable=E1123
-            use_triton=use_triton,
-            desc_act=False,
-            group_size=group_size,
-            bits=bits,
-            disable_exllama=disable_exllamav1,
-            disable_exllamav2=disable_exllamav2,
-            use_qigen=use_qigen,
-            use_marlin=not disable_marlin,
-        )
     return QuantLinear
 
 
@@ -174,7 +332,9 @@ def filter_quantization_config(quantization_config):
         "scale_dtype": "torch.float16",
         "seqlen": 2048,
     }
-    iters = quantization_config.get("iters", 200)
+    iters = quantization_config.get("iters")
+    if iters is None:
+        iters = 0
 
     default_dict["lr"] = 1.0 / iters if iters > 0 else 5e-3
     default_dict["minmax_lr"] = default_dict["lr"]
@@ -192,3 +352,30 @@ def filter_quantization_config(quantization_config):
         quantization_config.pop("act_dynamic", None)
         quantization_config.pop("act_sym", None)
         quantization_config.pop("act_group_size", None)
+
+    clean_list = ("supported_types", "quant_block_list", "rotation_configs")
+    for key in list(quantization_config.keys()):
+        if callable(key):
+            quantization_config.pop(key)
+        elif isinstance(quantization_config[key], (list, tuple)):
+            if any([callable(item) for item in quantization_config[key]]):
+                quantization_config.pop(key)
+            elif len(quantization_config[key]) == 0:
+                quantization_config.pop(key)
+        if key in clean_list and key in quantization_config:
+            quantization_config.pop(key)
+    return quantization_config
+
+
+def release_layer_safely(layer: nn.Module):
+    """
+    Safely releases the weight and bias tensors of a layer to free memory.
+    Handles the case where attributes might not exist or are already None.
+    """
+    for attr in ["weight", "bias"]:
+        if hasattr(layer, attr):
+            tensor = getattr(layer, attr)
+            if tensor is not None:
+                # Detach and delete to avoid memory leaks
+                tensor.detach_()
+                setattr(layer, attr, None)

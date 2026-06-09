@@ -37,18 +37,17 @@ from __future__ import annotations
 import json
 import os
 import re
-import sys
 from functools import partial
 from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator
 
 import numpy as np
-import requests
 import torch
 from transformers import AutoConfig
 
 from auto_round.export.export_to_gguf.config import ModelType
+from auto_round.export.export_to_gguf.gguf_dtype import GGUFDTypeSelector
 from auto_round.export.export_to_gguf.packing import ggml_quant
 from auto_round.utils import (
     LazyImport,
@@ -56,7 +55,9 @@ from auto_round.utils import (
     clear_memory,
     get_module,
     get_packing_device,
-    is_fp8_model,
+    is_quantized_input_module,
+    is_separate_tensor,
+    is_transformers_version_greater_or_equal_5_4_0,
     logger,
 )
 
@@ -66,25 +67,9 @@ if TYPE_CHECKING:
     from torch import Tensor
 
 
-def download_convert_file(redownload=False):
-    CONVERT_URL = "https://raw.githubusercontent.com/ggml-org/llama.cpp/refs/heads/master/convert_hf_to_gguf.py"
-    FILE_NAME = "convert_hf_to_gguf.py"
-    gguf_export_dir = os.path.dirname(__file__)
-    if redownload is False and FILE_NAME in os.listdir(gguf_export_dir):
-        return
-    try:
-        response = requests.get(CONVERT_URL)
-    except:
-        logger.error(
-            f"Fail to download the dependency file, please try downloading the convert_hf_to_gguf.py"
-            f" from https://github.com/ggml-org/llama.cpp manually and move it to {gguf_export_dir}."
-        )
-        sys.exit(-1)
-    with open(os.path.join(gguf_export_dir, FILE_NAME), "w") as f:
-        f.write(response.text)
-
-
-def wrapper_model_instance(model_instance, model, layer_config, low_cpu_mem_usage=False):
+def wrapper_model_instance(
+    model_instance, model, layer_config, low_cpu_mem_usage=False, device=None, quant_nontext_module=False
+):
     if model_instance.model_arch == gguf.MODEL_ARCH.MMPROJ and model_instance.fname_out.is_dir():
         model_instance.fname_out = model_instance.fname_out / "mmproj-model.gguf"
     model_instance.model = model
@@ -93,6 +78,9 @@ def wrapper_model_instance(model_instance, model, layer_config, low_cpu_mem_usag
 
     model_instance.get_tensors = partial(get_tensors, model_instance)
     model_instance.prepare_tensors = partial(prepare_tensors, model_instance)
+
+    model_instance.device = device
+    model_instance.quant_nontext_module = quant_nontext_module
 
     return model_instance
 
@@ -135,11 +123,19 @@ def get_moe_name(cls, name, new_name):
     return name
 
 
+def is_mmproj_tensor_name(name):
+    from auto_round.utils.common import MM_KEYS
+
+    name = name.lower()
+    return any(key in name for key in MM_KEYS)
+
+
 def get_tensors(cls) -> Iterator[tuple[str, Tensor]]:
     if not hasattr(cls.model, "tensor_name_list"):
         cls.model.tensor_name_list = []
 
-    reverse_key_mapping = {v: k for k, v in cls.model._checkpoint_conversion_mapping.items()}
+    checkpoint_conversion_mapping = getattr(cls.model, "_checkpoint_conversion_mapping", {}) or {}
+    reverse_key_mapping = {v: k for k, v in checkpoint_conversion_mapping.items()}
     for name, tensor in cls.model.named_parameters():
         if name not in cls.model.tensor_name_list:
             cls.model.tensor_name_list.append(name)
@@ -153,7 +149,7 @@ def get_tensors(cls) -> Iterator[tuple[str, Tensor]]:
         yield name, tensor
 
     def is_extra_tensor(tensor_name):
-        if is_fp8_model(cls.model) and "scale" in tensor_name.split(".")[-1]:
+        if getattr(cls.model, "_is_quantized_input_module", False) and "scale" in tensor_name.split(".")[-1]:
             return False
         if tensor_name not in cls.model.tensor_name_list:
             return True
@@ -186,8 +182,10 @@ def get_tensors(cls) -> Iterator[tuple[str, Tensor]]:
         yield name, tensor
 
 
-def _quant_data_with_args(data_torch, data_qtype, scale, zp, d_scale=None, wmin=None, d_wmin=None, imatrix=None):
-    device = data_torch.device
+def _quant_data_with_args(
+    data_torch, data_qtype, scale, zp, d_scale=None, wmin=None, d_wmin=None, imatrix=None, device=None
+):
+    device = data_torch.device if device is None else device
     data_torch = data_torch.to(torch.float32)
     scale = scale.to(torch.float32) if isinstance(scale, torch.Tensor) else scale
     zp = zp.to(torch.float32) if isinstance(zp, torch.Tensor) else zp
@@ -210,75 +208,113 @@ def _quant_data_with_args(data_torch, data_qtype, scale, zp, d_scale=None, wmin=
     return data
 
 
-def _quant_data(cls, data_torch, data_qtype, name, modify_name, bid):
-    suffix = ".weight"
-    device = data_torch.device
-    if suffix in name:
-        layer_name = name[: -len(suffix)]
-        module = get_module(cls.model, layer_name)
-        if hasattr(module, "scale"):
-            if hasattr(cls, "permute"):
-                bs = module.weight.shape[0]
-                for attr in ["scale", "zp", "w_d_scale", "w_d_wmin", "w_wmin"]:
-                    if hasattr(module, attr) and getattr(module, attr) is not None:
-                        attr_tensor = getattr(module, attr)
-                        if not isinstance(attr_tensor, torch.Tensor):
-                            continue
-                        ori_shape = attr_tensor.shape
-                        attr_tensor = cls.modify_tensors(attr_tensor.reshape(bs, -1), modify_name, bid)[0][1]
-                        attr_tensor = attr_tensor.reshape(ori_shape)
-                        setattr(module, attr, attr_tensor)
-            scale = module.scale if hasattr(module, "scale") else None
-            zp = module.zp if hasattr(module, "zp") else None
-            data_torch = data_torch.to(torch.float32)
-            scale = scale.to(torch.float32) if isinstance(scale, torch.Tensor) else scale
-            zp = zp.to(torch.float32) if isinstance(zp, torch.Tensor) else zp
-            if data_qtype.name.lower().endswith("_k"):
-                d_scale = module.w_d_scale.to(torch.float32) if hasattr(module, "w_d_scale") else None
-                d_wmin = module.w_d_wmin.to(torch.float32) if hasattr(module, "w_d_wmin") else None
-                wmin = module.w_wmin.to(torch.float32) if hasattr(module, "w_wmin") else None
-                imatrix = module.imatrix.to(torch.float32) if hasattr(module, "imatrix") else None
+def need_modify_tensor(cls, name):
+    hf_arch = getattr(cls, "hf_arch", "")
+    if hf_arch in "Qwen3NextForCausalLM" and "in_proj_qkvz.weight" in name:
+        return True
+    return False
 
-                data = ggml_quant(
-                    data_torch,
-                    data_qtype.name.lower(),
-                    scale,
-                    zp,
-                    wmin=wmin,
-                    d_scale=d_scale,
-                    d_wmin=d_wmin,
-                    imatrix=imatrix,
-                    device=device,
-                )
-            else:
-                data = ggml_quant(data_torch, data_qtype.name.lower(), scale, zp, device=device)
-        else:
-            # if data_torch.dtype ==torch.float32:
-            #     data_qtype = gguf.GGMLQuantizationType.F32
-            # else:
-            #     data_qtype = gguf.GGMLQuantizationType.F16
-            data_qtype = gguf.GGMLQuantizationType.F32  ##FP16 has issues at inference
-            data = data_torch.to(torch.float32).squeeze().cpu().numpy()
+
+def _quant_data(cls, data_torch, data_qtype, name, modify_name, new_name, bid, device=None):
+    """
+
+    Args:
+        data_torch: original data tensor
+        data_qtype: quantization type
+        name: original tensor name, for getting auto_round config, model.language_model.layers.0.input_linear.weight
+        modify_name: modified tensor name, for gguf mapping, model.layers.0.input_linear.weight
+        new_name: name after modify_tensors, gguf using this to save tensor, like blk.0.ffn_gate.weight
+        bid: block id
+        device: device to perform quantization. Defaults to None.
+
+    """
+    suffix = ".weight"
+    device = data_torch.device if device is None else device
+
+    if name.endswith(suffix):
+        layer_name = name[: -len(suffix)]
     else:
-        # for Llama-4
-        # if data_torch.dtype == torch.float32:
-        #     data_qtype = gguf.GGMLQuantizationType.F32
-        # else:
-        #     data_qtype = gguf.GGMLQuantizationType.F16
-        # data = data_torch.squeeze().cpu().numpy()
-        # data_qtype = gguf.GGMLQuantizationType.F32
-        # data = data_torch.to(torch.float32).squeeze().cpu().numpy()
-        data = ggml_quant(data_torch, data_qtype.name.lower(), device=device)
+        layer_name = name
+    module = get_module(cls.model, layer_name)
+    kwargs = {
+        "scale": None,
+        "zp": None,
+        "d_scale": None,
+        "d_wmin": None,
+        "wmin": None,
+        "imatrix": None,
+    }
+    # patch for Qwen3_5, Qwen3_5 handles some weights specially,
+    # but the scale doesn't match; these weights are handled by gguf itself.
+    # Define model architectures that need special handling
+    QWEN3_5_MODELS = {
+        "Qwen3_5ForCausalLM",
+        "Qwen3_5MoeForCausalLM",
+        "Qwen3_5MoeForConditionalGeneration",
+        "Qwen3_5ForConditionalGeneration",
+    }
+
+    QWEN3_5_SKIP_KEYS = {
+        ".in_proj_qkv.",
+        ".in_proj_z",
+        ".conv1d",
+        ".in_proj_b.",
+        ".in_proj_a.",
+        ".A_log",
+        ".dt_bias",
+        ".out_proj.",
+    }
+
+    hf_arch = getattr(cls, "hf_arch", "")
+    should_skip = hf_arch in QWEN3_5_MODELS and any(key in name for key in QWEN3_5_SKIP_KEYS)
+
+    if not should_skip:
+        # support for MOE model with cls experts not linear
+        for attr in ["scale", "zp", "w_d_scale", "w_d_wmin", "w_wmin"]:
+            if not (hasattr(module, attr) and getattr(module, attr) is not None):
+                continue
+
+            attr_tensor = getattr(module, attr)
+            if not isinstance(attr_tensor, torch.Tensor):
+                continue
+
+            if hasattr(cls, "permute") or need_modify_tensor(cls, name):
+                bs = module.weight.shape[0]
+                attr_tensors_dict = dict(cls.modify_tensors(attr_tensor.reshape(bs, -1), modify_name, bid))
+                attr_tensor = attr_tensors_dict[new_name]
+
+            # Map attribute names to kwargs keys: w_d_scale -> d_scale, w_d_wmin -> d_wmin, w_wmin -> wmin
+            kwargs_key = attr.replace("w_", "") if attr.startswith("w_") else attr
+            kwargs[kwargs_key] = attr_tensor.to(torch.float32)
+    data_torch = data_torch.to(torch.float32)
+    data = ggml_quant(data_torch, data_qtype.name.lower(), device=device, **kwargs)
+    # else:
+    #     # if data_torch.dtype ==torch.float32:
+    #     #     data_qtype = gguf.GGMLQuantizationType.F32
+    #     # else:
+    #     #     data_qtype = gguf.GGMLQuantizationType.F16
+    #     data_qtype = gguf.GGMLQuantizationType.F32  ##FP16 has issues at inference
+    #     data = data_torch.to(torch.float32).squeeze().cpu().numpy()
     return data, data_qtype
 
 
-def get_qtype_by_layer_config(layer_config, name, data_qtype):
+def get_qtype_by_layer_config(layer_config, name, data_qtype, *, explicit_only=False):
     name = name[: -len(".weight")]
-    if name not in layer_config or layer_config[name]["bits"] >= 16:
+    if name not in layer_config and name.endswith("embed_tokens"):
+        embedding_names = [key for key in layer_config if key.endswith("embed_tokens")]
+        if len(embedding_names) == 1:
+            name = embedding_names[0]
+    elif name == "token_embd":
+        embedding_names = [key for key in layer_config if key.endswith("embed_tokens")]
+        if len(embedding_names) == 1:
+            name = embedding_names[0]
+    if name not in layer_config:
+        return None if explicit_only else data_qtype
+    if layer_config[name]["bits"] >= 16:
         return data_qtype
-    bits = layer_config[name]["bits"]
-    super_bits = layer_config[name]["super_bits"]
-    sym = layer_config[name]["sym"]
+    bits = layer_config[name].get("bits")
+    super_bits = layer_config[name].get("super_bits")
+    sym = layer_config[name].get("sym")
     if bits == 2:
         return gguf.GGMLQuantizationType.Q2_K
     if bits == 3:
@@ -331,6 +367,11 @@ def get_qtype_by_layer_config(layer_config, name, data_qtype):
 
 
 def _special_name_handle(cls, name):
+    # using transformers >= 5.4, model.language_model.embed_tokens.weight changed to
+    # model.language_model.model.embed_tokens.weight after saved
+    if is_transformers_version_greater_or_equal_5_4_0():
+        name = name.replace("language_model.model.", "language_model.")
+
     # for Qwen2VL
     def remove_prefix(name, key_list):
         for key in key_list:
@@ -352,6 +393,13 @@ def _special_name_handle(cls, name):
         visual_keys = ["multi_modal_projector", "vision_tower", "multimodal_projector"]
         name = remove_prefix(name, visual_keys)
 
+        # AutoRound exports tensors from a live transformers model, while gguf tensor_mapping
+        # expects checkpoint-style names. Normalize known Gemma3 vision/projector variants.
+        if name.startswith("vision_tower.") and not name.startswith("vision_tower.vision_model."):
+            name = name.replace("vision_tower.", "vision_tower.vision_model.", 1)
+        if name.startswith("multi_modal_projector.mm_input_projection_weight"):
+            name = name.replace("mm_input_projection_weight", "mm_input_projection.weight", 1)
+
     # for LlavaForConditionalGeneration
     if cls.model_arch == gguf.MODEL_ARCH.LLAMA:
         name = name.replace("language_model.", "")
@@ -368,11 +416,41 @@ def _special_name_handle(cls, name):
     return name
 
 
+def _count_attention_wv_tensors(cls):
+    count = 0
+    for name, data_torch in chain(cls.generate_extra_tensors(), cls.get_tensors()):
+        if data_torch is None or data_torch.numel() == 0:
+            continue
+        filtered = cls.filter_tensors((name, lambda data_torch=data_torch: data_torch))
+        if filtered is None:
+            continue
+        modify_name = _special_name_handle(cls, filtered[0])
+        try:
+            new_name = cls.map_tensor_name(modify_name)
+        except Exception:
+            continue
+        count += any(key in new_name for key in ("attn_v.weight", "attn_qkv.weight", "attn_kv_b.weight"))
+    return count or None
+
+
 def prepare_tensors(cls):
-    max_name_len = max(len(s) for _, s in cls.tensor_map.mapping.values()) + len(".weight,")
+    device = get_packing_device(cls.device)
+    if not hasattr(cls, "_gguf_dtype_selector"):
+        cls._gguf_dtype_selector = GGUFDTypeSelector(cls.hparams, cls.ftype, cls.model_arch)
+        cls._gguf_dtype_selector.n_attention_wv = _count_attention_wv_tensors(cls)
+
+    # Handle empty tensor_map for models with block_count=0 (like MobileNetV5)
+    if cls.tensor_map.mapping:
+        max_name_len = max(len(s) for _, s in cls.tensor_map.mapping.values()) + len(".weight,")
+    else:
+        max_name_len = len("vision_encoder.weight,")  # Default reasonable length
 
     for name, data_torch in chain(cls.generate_extra_tensors(), cls.get_tensors()):
-
+        is_mmproj_model = cls.model_arch == gguf.MODEL_ARCH.MMPROJ
+        if is_mmproj_model != is_mmproj_tensor_name(name):
+            continue
+        if name in getattr(cls.model, "_tied_weights_keys", []) and not is_separate_tensor(cls.model, name):
+            continue
         if data_torch is None or data_torch.numel() == 0:
             continue
         # we don't need these
@@ -386,6 +464,11 @@ def prepare_tensors(cls):
                 or name_split[: len(current_packing_block_split)] != current_packing_block_split
             ):
                 continue
+
+        filtered = cls.filter_tensors((name, lambda data_torch=data_torch: data_torch))
+        if filtered is None:
+            continue
+        name = filtered[0]
 
         old_dtype = data_torch.dtype
 
@@ -403,7 +486,6 @@ def prepare_tensors(cls):
         clean_weight_list = []
 
         modify_name = _special_name_handle(cls, name)
-        orig_device = data_torch.device
         for new_name, data_torch in cls.modify_tensors(data_torch, modify_name, bid):
             skip = False
             for tensor_info in cls.gguf_writer.tensors:
@@ -413,6 +495,7 @@ def prepare_tensors(cls):
                     break
             if skip:
                 continue
+            # squeeze is necessary for reloading in transformers.
             data = data_torch.squeeze()
             n_dims = len(data.shape)
             data_qtype: gguf.GGMLQuantizationType | bool = cls.tensor_force_quant(name, new_name, bid, n_dims)
@@ -428,6 +511,7 @@ def prepare_tensors(cls):
                     cls.match_model_tensor_name(new_name, key, bid)
                     for key in (
                         gguf.MODEL_TENSOR.FFN_GATE_INP,
+                        gguf.MODEL_TENSOR.FFN_GATE_INP_SHEXP,
                         gguf.MODEL_TENSOR.POS_EMBD,
                         gguf.MODEL_TENSOR.TOKEN_TYPES,
                         gguf.MODEL_TENSOR.SSM_CONV1D,
@@ -444,6 +528,10 @@ def prepare_tensors(cls):
                         gguf.MODEL_TENSOR.A_ENC_EMBD_POS,
                         gguf.MODEL_TENSOR.ALTUP_CORRECT_COEF,
                         gguf.MODEL_TENSOR.ALTUP_PREDICT_COEF,
+                        # Kimi KDA conv weights should be F32
+                        gguf.MODEL_TENSOR.SSM_CONV1D_Q,
+                        gguf.MODEL_TENSOR.SSM_CONV1D_K,
+                        gguf.MODEL_TENSOR.SSM_CONV1D_V,
                     )
                 )
                 or not new_name.endswith(".weight")
@@ -473,10 +561,13 @@ def prepare_tensors(cls):
             name = get_moe_name(cls, name, new_name)
             clean_weight_list.append(name)
             # get data_qtype by layer_config
-            if isinstance(data_qtype, bool):
-                data_qtype = get_qtype_by_layer_config(cls.layer_config, name, data_qtype)
-
+            layer_config_qtype = get_qtype_by_layer_config(cls.layer_config, name, data_qtype, explicit_only=True)
             # # No override (data_qtype is False), or wants to be quantized (data_qtype is True)
+            if layer_config_qtype is not None:
+                data_qtype = layer_config_qtype
+            elif isinstance(data_qtype, bool):
+                data_qtype = cls._gguf_dtype_selector.select_qtype(new_name, n_dims)
+
             if isinstance(data_qtype, bool):
                 if cls.ftype == gguf.LlamaFileType.ALL_F32:
                     data_qtype = gguf.GGMLQuantizationType.F32
@@ -523,16 +614,31 @@ def prepare_tensors(cls):
                 elif data_qtype == gguf.GGMLQuantizationType.Q6_K:
                     data_qtype = gguf.GGMLQuantizationType.Q8_0
 
+            if cls.model_arch == gguf.MODEL_ARCH.MMPROJ and cls.quant_nontext_module is False:
+                data_qtype = gguf.GGMLQuantizationType.F32
+
+            from auto_round.export.export_to_gguf.config import GGML_QUANT_SIZES
+
+            if data_qtype.name.lower() in GGML_QUANT_SIZES:
+                block_size, type_size = GGML_QUANT_SIZES[data_qtype.name.lower()]
+                if data_torch.shape[-1] % block_size != 0:
+                    logger.warning(
+                        f"{new_name}: Can't quantize tensor with shape {data_torch.shape} to {data_qtype.name},"
+                        " fallback to F16"
+                    )
+                    data_qtype = gguf.GGMLQuantizationType.F16
+
             if isinstance(data_qtype, bool) or data_qtype in [
                 gguf.GGMLQuantizationType.F16,
                 gguf.GGMLQuantizationType.BF16,
                 gguf.GGMLQuantizationType.F32,
             ]:
+                # squeeze is necessary for reloading in transformers.
                 data = data_torch.squeeze().cpu().numpy()
 
                 # if data ends up empty, it means data_torch was a scalar tensor -> restore
-                if len(data.shape) == 0:
-                    data = data_torch.numpy()
+                if len(data_torch.shape) == 0:
+                    data = data_torch.cpu().numpy()
                 try:
                     data = gguf.quants.quantize(data, data_qtype)
                 except gguf.QuantError as e:
@@ -541,7 +647,7 @@ def prepare_tensors(cls):
                     data = gguf.quants.quantize(data, data_qtype)
             else:
                 # for deepseek v2
-                if name.endswith("kv_b_proj.weight") and cls.model_arch.name == "DEEPSEEK2":
+                if name.endswith("kv_b_proj.weight") and cls.model_arch.name in ("DEEPSEEK2", "GLM_DSA"):
                     layer_name = name[: -len(".weight")]
                     module = get_module(cls.model, layer_name)
                     n_head_kv = cls.hparams["num_key_value_heads"]
@@ -567,7 +673,7 @@ def prepare_tensors(cls):
                             else:
                                 attr_list[attr] = v_b
                     attr_list["imatrix"] = module.imatrix if hasattr(module, "imatrix") else None
-                    data = _quant_data_with_args(data_torch, data_qtype, **attr_list)
+                    data = _quant_data_with_args(data_torch, data_qtype, device=device, **attr_list)
 
                 # for MOE model
                 elif len(data_torch.shape) == 3 and len(re.findall(r"\d+", name)) == 2:
@@ -578,12 +684,16 @@ def prepare_tensors(cls):
                             if arr_name[i].isdecimal() and int(arr_name[i]) == (data_torch.shape[0] - 1):
                                 arr_name[i] = str(idx)
                         arr_name = ".".join(arr_name)
-                        arr, data_qtype = _quant_data(cls, arr, data_qtype, arr_name, modify_name, bid)
+                        arr, data_qtype = _quant_data(
+                            cls, arr, data_qtype, arr_name, modify_name, new_name, bid, device=device
+                        )
                         new_data.append(arr)
                     data = np.array(new_data)
                     del new_data
                 else:
-                    data, data_qtype = _quant_data(cls, data_torch, data_qtype, name, modify_name, bid)
+                    data, data_qtype = _quant_data(
+                        cls, data_torch, data_qtype, name, modify_name, new_name, bid, device=device
+                    )
 
             shape = gguf.quant_shape_from_byte_shape(data.shape, data_qtype) if data.dtype == np.uint8 else data.shape
 
@@ -595,7 +705,7 @@ def prepare_tensors(cls):
                 f"{f'%-{max_name_len}s' % f'{new_name},'} {old_dtype}" f" --> {data_qtype.name}, shape = {shape_str}"
             )
             if not (hasattr(cls, "current_packing_block") and cls.current_packing_block is not None):
-                clear_memory(device_list=[orig_device])
+                clear_memory(device_list=[cls.device])
 
             cls.gguf_writer.add_tensor(new_name, data, raw_dtype=data_qtype)
 

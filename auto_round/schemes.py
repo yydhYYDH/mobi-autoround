@@ -13,12 +13,18 @@
 # limitations under the License.
 import copy
 from copy import deepcopy
-from dataclasses import dataclass, fields
-from typing import Optional, Union
+from dataclasses import asdict, dataclass, fields
+from typing import TYPE_CHECKING, Any, Optional, Union
 
 import torch
 
+from auto_round.logger import logger
+from auto_round.utils import SUPPORTED_DTYPES, contain_any_mm_keys, infer_bits_by_data_type
+
 __all__ = ["QuantizationScheme", "get_gguf_scheme", "preset_name_to_scheme"]
+
+if TYPE_CHECKING:
+    from auto_round.auto_scheme.gen_auto_scheme import AutoScheme
 
 
 @dataclass
@@ -34,10 +40,13 @@ class QuantizationScheme:
     act_dynamic: Optional[bool] = None
     super_bits: Optional[int] = None
     super_group_size: Optional[int] = None
+    rotation_config: Optional[dict] = None
 
     @classmethod
     def from_dict(cls, config: dict):
-        return cls(**config)
+        field_names = {f.name for f in fields(cls)}
+        filtered_config = {k: v for k, v in config.items() if k in field_names}
+        return cls(**filtered_config)
 
     @classmethod
     def get_attributes(cls: "QuantizationScheme") -> list[str]:
@@ -83,7 +92,14 @@ class QuantizationScheme:
         for field in self.get_attributes():
             if skip_act_check and field.startswith("act_"):
                 continue
-            if getattr(self, field) != getattr(other, field):
+            self_val = getattr(self, field)
+            other_val = getattr(other, field)
+            # Treat None and empty dict as equivalent for dict fields like rotation_config
+            if self_val != other_val:
+                if isinstance(self_val, dict) and not self_val and other_val is None:
+                    continue
+                if isinstance(other_val, dict) and not other_val and self_val is None:
+                    continue
                 return False
         return True
 
@@ -95,8 +111,26 @@ def preset_name_to_scheme(name: str) -> QuantizationScheme:
     if name not in PRESET_SCHEMES:
         raise KeyError(f"Unknown preset scheme name {name}, " f"available names: {list(PRESET_SCHEMES.keys())}")
 
+    if name == "INT8_W8A8":
+        logger.warning_once(
+            "The 'INT8_W8A8' scheme name is deprecated and will be removed in a future release. "
+            "Please use 'INT8' instead."
+        )
+
     scheme_args = deepcopy(PRESET_SCHEMES[name])
     return scheme_args
+
+
+def scheme_to_preset_name(scheme: Union[str, QuantizationScheme]) -> str:
+    """Get preset scheme name from a QuantizationScheme instance."""
+    if isinstance(scheme, str):
+        name = scheme.upper()
+        return name if name in PRESET_SCHEMES else ""
+
+    for key, val in PRESET_SCHEMES.items():
+        if val == scheme:
+            return key
+    return ""
 
 
 def is_preset_scheme(name: str) -> bool:
@@ -104,9 +138,170 @@ def is_preset_scheme(name: str) -> bool:
     return name.upper() in PRESET_SCHEMES
 
 
+def _reconcile_bits_and_dtype(config: dict, prefix: str = ""):
+    """
+    Harmonizes 'bits' and 'data_type' for weights or activations.
+    Ensures internal consistency by prioritizing data_type inference.
+    """
+
+    dt_key = f"{prefix}data_type"
+    bits_key = f"{prefix}bits"
+
+    if config.get(dt_key) is None:
+        return
+
+    # Infer the correct bit-width based on the data_type string
+    inferred_bits = infer_bits_by_data_type(config[dt_key])
+
+    if inferred_bits is not None and inferred_bits < 16:
+        # Check for conflict between user-specified bits and inferred bits
+        if inferred_bits != config.get(bits_key):
+            logger.warning(f"'{dt_key}' does not match '{bits_key}'. " f"Resetting '{bits_key}' to {inferred_bits}.")
+            config[bits_key] = inferred_bits
+
+        # Normalize data_type (e.g., 'mx_fp4' -> 'mx')
+        for supported in SUPPORTED_DTYPES:
+            if config[dt_key] == f"{supported}{inferred_bits}":
+                config[dt_key] = supported
+                break
+
+
+def _override_scheme_with_user_specify(
+    scheme: Union[str, dict, QuantizationScheme], user_scheme_overrides: dict[str, Any], return_str=True
+) -> Union[str, QuantizationScheme]:
+    """
+    Updates a base quantization scheme with user-provided overrides.
+    Handles GGUF formatting and synchronizes weight/activation parameters.
+    """
+    # 1. GGUF special handling: map data_type suffix to GGUF scheme names
+    dt_override = user_scheme_overrides.get("data_type", "")
+    if (
+        isinstance(scheme, QuantizationScheme) or (isinstance(scheme, str) and not scheme.startswith("gguf"))
+    ) and dt_override.endswith("_dq"):
+        if "bits" not in user_scheme_overrides:
+            raise KeyError(f"Must specify 'bits' when using data_type={dt_override}")
+
+        bits = user_scheme_overrides["bits"]
+        suffix = "k" if bits == 6 else "k_s"
+        scheme = f"gguf:q{bits}_{suffix}"
+
+    # 2. Convert input scheme to a dictionary for processing
+    if isinstance(scheme, QuantizationScheme):
+        scheme_dict = asdict(scheme)
+    elif isinstance(scheme, str):
+        normalized_name = scheme.strip("'\" ").upper()
+        if normalized_name.startswith("GGUF") and len(user_scheme_overrides) > 0:
+            logger.warning_once(
+                "When using GGUF scheme, user-specified overrides will be ignored to ensure format compatibility."
+            )
+            user_scheme_overrides = {}
+        # If no overrides exist, return the normalized string immediately
+        if not user_scheme_overrides and return_str:
+            return normalized_name
+        scheme_dict = asdict(preset_name_to_scheme(normalized_name))
+    else:
+        scheme_dict = scheme.copy()
+
+    # 3. Apply overrides and define default behaviors
+    scheme_dict.update(user_scheme_overrides)
+
+    if scheme_dict.get("act_dynamic") is None:
+        scheme_dict["act_dynamic"] = True
+
+    # 4. Reconcile weight settings (bits vs data_type)
+    _reconcile_bits_and_dtype(scheme_dict)
+
+    # 5. Fallback logic: Inherit activation settings from weight settings
+    scheme_dict["act_group_size"] = (
+        scheme_dict.get("act_group_size")
+        if scheme_dict.get("act_group_size") is not None
+        else scheme_dict.get("group_size")
+    )
+    scheme_dict["act_bits"] = scheme_dict.get("act_bits") or 16
+    scheme_dict["act_sym"] = (
+        scheme_dict.get("act_sym") if scheme_dict.get("act_sym") is not None else scheme_dict.get("sym")
+    )
+
+    # 6. Activation data_type logic
+    if scheme_dict.get("act_data_type") is None:
+        is_supported = scheme_dict["data_type"] in SUPPORTED_DTYPES
+        if is_supported and scheme_dict["act_bits"] < 16:
+            scheme_dict["act_data_type"] = scheme_dict["data_type"]
+            logger.info(f"Activation adopting weight data_type: {scheme_dict['data_type']}")
+        else:
+            scheme_dict["act_data_type"] = "float"
+
+    # 7. Reconcile activation settings
+    _reconcile_bits_and_dtype(scheme_dict, prefix="act_")
+
+    return QuantizationScheme.from_dict(scheme_dict)
+
+
+def _parse_scheme(
+    scheme: Union[str, dict, QuantizationScheme, "AutoScheme"], user_scheme_overrides: dict[str, Any]
+) -> tuple[Union[str, QuantizationScheme], bool]:
+    """
+    Parses the final scheme.
+    """
+    from auto_round.auto_scheme.gen_auto_scheme import AutoScheme
+
+    is_auto_scheme = isinstance(scheme, AutoScheme)
+    if is_auto_scheme:
+        if not scheme.options:
+            raise ValueError("AutoScheme options cannot be empty")
+        else:
+            for option in scheme.options:
+                if isinstance(option, str):
+                    if "mixed" in option:
+                        raise ValueError(f"Mixed option {option} is not supported")
+
+        # Map user overrides across all auto-scheme options
+        scheme.options = [_override_scheme_with_user_specify(opt, user_scheme_overrides) for opt in scheme.options]
+
+        # Select the primary scheme for attribute binding (skipping BF16)
+        default_scheme = scheme.options[0]
+        for opt in scheme.options:
+            if opt == "BF16":
+                continue
+            if isinstance(opt, QuantizationScheme):
+                if opt.bits < 16 or (opt.act_bits and opt.act_bits < 16):
+                    default_scheme = opt
+                    break
+    else:
+        default_scheme = _override_scheme_with_user_specify(scheme, user_scheme_overrides)
+
+    # Extract attributes from the chosen default_scheme
+    if isinstance(default_scheme, str):
+        final_attrs = _override_scheme_with_user_specify(default_scheme, user_scheme_overrides, return_str=False)
+        final_attrs = asdict(final_attrs)
+    else:
+        final_attrs = asdict(default_scheme)
+    return default_scheme, is_auto_scheme, final_attrs
+
+
 W4A16 = QuantizationScheme.from_dict(
     {
         "bits": 4,
+        "sym": True,
+        "group_size": 128,
+        "data_type": "int",
+        "act_bits": 16,
+    }
+)
+
+W5A16 = QuantizationScheme.from_dict(
+    {
+        "bits": 5,
+        "sym": True,
+        "group_size": 128,
+        "data_type": "int",
+        "act_bits": 16,
+    }
+)
+
+W6A16 = QuantizationScheme.from_dict(
+    {
+        "bits": 6,
         "sym": True,
         "group_size": 128,
         "data_type": "int",
@@ -133,7 +328,6 @@ W2A16G64 = QuantizationScheme.from_dict(
         "act_bits": 16,
     }
 )
-
 
 W2A16G32 = QuantizationScheme.from_dict(
     {
@@ -184,9 +378,36 @@ MXFP4 = QuantizationScheme.from_dict(
         "group_size": 32,
         "data_type": "mx_fp",
         "act_bits": 4,
+        "act_data_type": "mx_fp",
+        "act_group_size": 32,
+        "act_sym": True,
+        "act_dynamic": True,
+    }
+)
+
+MXFP6 = QuantizationScheme.from_dict(
+    {
+        "bits": 6,
+        "group_size": 32,
+        "data_type": "mx_fp",
+        "act_bits": 6,
+        "act_data_type": "mx_fp",
+        "act_group_size": 32,
+        "act_sym": True,
+        "act_dynamic": True,
+    }
+)
+
+MXFP4_RCEIL = QuantizationScheme.from_dict(
+    {
+        "bits": 4,
+        "group_size": 32,
+        "data_type": "mx_fp",
+        "act_bits": 4,
         "act_data_type": "mx_fp_rceil",
         "act_group_size": 32,
         "act_sym": True,
+        "act_dynamic": True,
     }
 )
 
@@ -196,9 +417,36 @@ MXFP8 = QuantizationScheme.from_dict(
         "group_size": 32,
         "data_type": "mx_fp",
         "act_bits": 8,
+        "act_data_type": "mx_fp",
+        "act_group_size": 32,
+        "act_sym": True,
+        "act_dynamic": True,
+    }
+)
+
+MXFP8_RCEIL = QuantizationScheme.from_dict(
+    {
+        "bits": 8,
+        "group_size": 32,
+        "data_type": "mx_fp",
+        "act_bits": 8,
         "act_data_type": "mx_fp_rceil",
         "act_group_size": 32,
         "act_sym": True,
+        "act_dynamic": True,
+    }
+)
+
+MXINT4 = QuantizationScheme.from_dict(
+    {
+        "bits": 4,
+        "group_size": 32,
+        "data_type": "mx_int",
+        "act_bits": 4,
+        "act_data_type": "mx_int",
+        "act_group_size": 32,
+        "act_sym": True,
+        "act_dynamic": True,
     }
 )
 
@@ -211,6 +459,7 @@ NVFP4 = QuantizationScheme.from_dict(
         "act_data_type": "nv_fp4_with_static_gs",
         "act_group_size": 16,
         "act_sym": True,
+        "act_dynamic": True,
     }
 )
 
@@ -224,6 +473,18 @@ FPW8A16 = QuantizationScheme.from_dict(
     }
 )
 
+FP8_BLOCK = QuantizationScheme.from_dict(
+    {
+        "bits": 8,
+        "group_size": (128, 128),
+        "data_type": "fp",
+        "act_bits": 8,
+        "act_group_size": 128,
+        "act_data_type": "fp",
+        "act_dynamic": True,
+        "act_sym": True,
+    }
+)
 
 # FP8 = asdict(QuantArgs.from_dict({
 #     "bits": 8,
@@ -246,6 +507,34 @@ FP8_STATIC = QuantizationScheme.from_dict(
     }
 )
 
+INT8 = QuantizationScheme.from_dict(
+    {
+        "bits": 8,
+        "group_size": -1,
+        "data_type": "int",
+        "sym": True,
+        "act_bits": 8,
+        "act_group_size": -1,
+        "act_data_type": "int",
+        "act_dynamic": True,
+        "act_sym": True,
+    }
+)
+
+INT4 = QuantizationScheme.from_dict(
+    {
+        "bits": 4,
+        "group_size": -1,
+        "data_type": "int",
+        "sym": True,
+        "act_bits": 4,
+        "act_group_size": -1,
+        "act_data_type": "int",
+        "act_dynamic": True,
+        "act_sym": True,
+    }
+)
+
 # For AutoScheme 16 bits options
 BF16 = QuantizationScheme.from_dict(
     {
@@ -261,16 +550,27 @@ PRESET_SCHEMES = {
     "W4A16": W4A16,
     "W2A16": W2A16,
     "W3A16": W3A16,
+    "W5A16": W5A16,
+    "W6A16": W6A16,
     "W8A16": W8A16,
     "W8A8": W8A8,
     "MXFP4": MXFP4,
+    "MXFP6": MXFP6,
+    "MXFP4_RCEIL": MXFP4_RCEIL,
     "MXFP8": MXFP8,
+    "MXFP8_RCEIL": MXFP8_RCEIL,
     "NVFP4": NVFP4,
     "FPW8A16": FPW8A16,
     "W2A16G64": W2A16G64,
     "W2A16G32": W2A16G32,
     "FP8_STATIC": FP8_STATIC,
     "BF16": BF16,
+    "W4A16_MIXED": W4A16,
+    "INT4": INT4,
+    "INT8": INT8,
+    "INT8_W8A8": INT8,
+    "FP8_BLOCK": FP8_BLOCK,
+    "MXINT4": MXINT4,
 }
 from auto_round.export.export_to_gguf.config import GGUF_CONFIG
 
@@ -281,23 +581,71 @@ for key, val in GGUF_CONFIG.items():
     value.pop("lm_head", None)
     PRESET_SCHEMES[key.upper()] = QuantizationScheme.from_dict(value)
 
-SPECIAL_SCHEMES = {"GGUF:Q2_K_MIXED": PRESET_SCHEMES["GGUF:Q2_K_S"]}
-PRESET_SCHEMES.update(SPECIAL_SCHEMES)
 
-
-def _handle_special_schemes(scheme_name: str, layer_config: dict, model: torch.nn.Module) -> dict:
+def _handle_special_schemes(
+    scheme_name: str,
+    layer_config: dict,
+    model: torch.nn.Module,
+    supported_types=None,
+    inner_supported_types=None,
+    quant_lm_head=False,
+    mllm=False,
+    quant_nontext_module=False,
+) -> dict:
     """handle special schemes, like GGUF:Q2_K_MIXED.
     Provide some special auto_round recipes.
 
     """
-    if scheme_name == "GGUF:Q2_K_MIXED":
+    if not isinstance(scheme_name, str):
+        return layer_config
+    if layer_config is None:
+        layer_config = {}
+    if scheme_name.lower() == "gguf:q2_k_mixed":
         for n, m in model.named_modules():
             if n in layer_config:
                 continue
+            if isinstance(m, torch.nn.Linear) and contain_any_mm_keys(n) and not quant_nontext_module:
+                layer_config[n] = "BF16"
+                continue
             if n == "lm_head" or isinstance(m, torch.nn.Embedding):
                 layer_config[n] = "GGUF:Q8_0"
-            elif isinstance(m, torch.nn.Linear) and ("expert" not in n or "shared_experts" in n) and n != "lm_head":
-                layer_config[n] = "GGUF:Q4_K_S"
+            elif isinstance(m, torch.nn.Linear) and ("expert" not in n or "shared_expert" in n) and n != "lm_head":
+                if m.weight.ndim == 3:
+                    layer_config[n] = "GGUF:Q2_K_S"
+                else:
+                    layer_config[n] = "GGUF:Q4_K_S"
+    if scheme_name.lower() == "w4a16_mixed":
+        logger.warning("W4A16_MIXED is experimental and the recipe may change in the future.")
+        from auto_round.utils import get_lm_head_name
+
+        lm_head_name = get_lm_head_name(model)
+        if supported_types is None:
+            from auto_round.utils import SUPPORTED_DTYPES
+
+            supported_types = SUPPORTED_DTYPES
+        if inner_supported_types is None:
+            from auto_round.utils import INNER_SUPPORTED_LAYER_TYPES
+
+            inner_supported_types = INNER_SUPPORTED_LAYER_TYPES
+        for n, m in model.named_modules():
+            if n in layer_config:
+                continue
+            if (
+                (type(m) in supported_types or type(m) in inner_supported_types)
+                and contain_any_mm_keys(n)
+                and quant_nontext_module
+            ):
+                layer_config[n] = {"bits": 16}
+                continue
+            if type(m) in supported_types or type(m) in inner_supported_types:
+                if "expert" in n and "shared" not in n:
+                    layer_config[n] = {"bits": 4, "data_type": "int"}
+                elif n != lm_head_name and mllm:
+                    layer_config[n] = {"bits": 16}
+                elif n != lm_head_name:
+                    layer_config[n] = {"bits": 8, "data_type": "int"}
+                elif n == lm_head_name and quant_lm_head:
+                    layer_config[n] = {"bits": 8, "data_type": "int"}
     return layer_config
 
 
@@ -305,6 +653,18 @@ def get_gguf_scheme(scheme: Union[str, QuantizationScheme]) -> str:
     if isinstance(scheme, str) and scheme.upper().startswith("GGUF"):
         return scheme
     if isinstance(scheme, str):
+        return ""
+    # AutoScheme is a lazy placeholder whose concrete option is resolved later
+    # (after model loading).  It is never a GGUF scheme itself.
+    from auto_round.auto_scheme.gen_auto_scheme import AutoScheme
+
+    if isinstance(scheme, AutoScheme):
+        # options is always a list after AutoScheme.__post_init__.
+        # If the primary option is a GGUF scheme, propagate it so that
+        # scale_dtype defaults to fp32 (GGUF convention).
+        primary = scheme.options[0] if scheme.options else None
+        if isinstance(primary, str) and primary.upper().startswith("GGUF"):
+            return primary
         return ""
     for key, val in PRESET_SCHEMES.items():
         # For q40 or q4_1 we only support it with str scheme， otherwise it will be matched incorrectly with W4G32

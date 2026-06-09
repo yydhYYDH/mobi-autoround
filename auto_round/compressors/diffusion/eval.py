@@ -17,7 +17,6 @@ import os
 
 import numpy as np
 import torch
-from PIL import Image
 from tqdm import tqdm
 
 from auto_round.compressors.diffusion.dataset import get_diffusion_dataloader
@@ -25,6 +24,7 @@ from auto_round.utils import LazyImport
 
 metrics = LazyImport("torchmetrics.multimodal")
 reward = LazyImport("ImageReward")
+Image = LazyImport("PIL.Image")
 
 
 def compute_clip(prompts, images, device: str = "cuda"):
@@ -70,6 +70,7 @@ def diffusion_eval(
     image_save_dir,
     batch_size,
     gen_kwargs,
+    limit=None,
 ):
     if (
         not importlib.util.find_spec("clip")
@@ -82,6 +83,7 @@ def diffusion_eval(
     dataloader, _, _ = get_diffusion_dataloader(prompt_file, nsamples=-1, bs=batch_size)
     prompt_list = []
     image_list = []
+    num_samples = 0
     for image_ids, prompts in dataloader:
         prompt_list.extend(prompts)
 
@@ -95,6 +97,9 @@ def diffusion_eval(
                 continue
             new_ids.append(image_id)
             new_prompts.append(prompts[idx])
+            num_samples += 1
+            if limit is not None and num_samples >= limit > 0:
+                break
 
         if len(new_prompts) == 0:
             continue
@@ -103,10 +108,13 @@ def diffusion_eval(
         for idx, image_id in enumerate(new_ids):
             output.images[idx].save(os.path.join(image_save_dir, str(image_id) + ".png"))
 
+        if limit is not None and num_samples >= limit > 0:
+            break
+
     result = {}
     for metric in metrics:
         result.update(metric_map[metric](prompt_list, image_list, pipe.device))
 
-    import tabulate
+    import tabulate  # pylint: disable=E0401
 
     print(tabulate.tabulate(result.items(), tablefmt="grid"))

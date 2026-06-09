@@ -21,9 +21,11 @@ from pathlib import Path
 import requests
 import torch
 
+from auto_round.export.export_to_gguf.config import ModelType
+from auto_round.export.export_to_gguf.convert import is_mmproj_tensor_name, wrapper_model_instance
+from auto_round.export.export_to_gguf.llama_cpp_conversion import get_conversion
+from auto_round.export.export_to_gguf.special_handle import handle_special_model
 from auto_round.logger import logger
-
-# from auto_round.export.export_to_gguf.convert_hf_to_gguf import ModelBase, ModelType, get_model_architecture
 from auto_round.utils import (
     LazyImport,
     check_to_quantized,
@@ -34,10 +36,6 @@ from auto_round.utils import (
     get_gguf_architecture,
     get_module,
 )
-
-convert_hf_to_gguf = LazyImport("auto_round.export.export_to_gguf.convert_hf_to_gguf")
-from auto_round.export.export_to_gguf.convert import wrapper_model_instance
-from auto_round.export.export_to_gguf.special_handle import handle_special_model
 
 TMP_DIR_NAME = "tmp_dir"
 
@@ -72,18 +70,21 @@ def create_model_class(
     layer_config,
     backend="gguf:q4_0",
     low_cpu_mem_usage=False,
-    model_type=convert_hf_to_gguf.ModelType.TEXT,
+    model_type=ModelType.TEXT,
+    device="cpu",
+    quant_nontext_module: bool = False,
 ):
     tmp_work_dir = model.name_or_path
     os.makedirs(output_dir, exist_ok=True)
     if not os.path.isdir(tmp_work_dir):
         tmp_work_dir = download_or_get_path(tmp_work_dir)
     with torch.inference_mode():
-        model_architecture = get_gguf_architecture(tmp_work_dir, model_type=model_type)
+        conversion = get_conversion(tmp_work_dir, model_type=model_type)
+        is_mistral_format = "mistral" in model.config.model_type and "params.json" in os.listdir(tmp_work_dir)
+        hparams = conversion.ModelBase.load_hparams(Path(tmp_work_dir), is_mistral_format)
+        model_architecture = conversion.get_model_architecture(hparams, conversion.model_type(model_type))
         try:
-            model_class = convert_hf_to_gguf.ModelBase.from_model_architecture(
-                model_architecture, model_type=model_type
-            )
+            model_class = conversion.get_model_class(model_architecture, model_type=model_type)
         except NotImplementedError:
             logger.error(f"Model {model_architecture} is not supported to export gguf format.")
             sys.exit(1)
@@ -98,14 +99,13 @@ def create_model_class(
             raise TypeError(f"{output_type} type is not supported")
         output_type = FTYPE_MAP.get(output_type.lower())
 
-        hparams = convert_hf_to_gguf.ModelBase.load_hparams(Path(tmp_work_dir), "mistral" in model.config.model_type)
         hparams.pop("quantization_config", None)
         model_instance = model_class(
             dir_model=Path(tmp_work_dir),
             ftype=output_type,
-            hparams=hparams,
             fname_out=Path(output_dir),
             is_big_endian=False,
+            hparams=hparams,
             model_name=model_name,
             split_max_tensors=False,
             split_max_size=0,
@@ -113,7 +113,12 @@ def create_model_class(
             small_first_shard=False,
         )
         model_instance = wrapper_model_instance(
-            model_instance, model=model, layer_config=layer_config, low_cpu_mem_usage=low_cpu_mem_usage
+            model_instance,
+            model=model,
+            layer_config=layer_config,
+            low_cpu_mem_usage=low_cpu_mem_usage,
+            device=device,
+            quant_nontext_module=quant_nontext_module,
         )
         model_instance = handle_special_model(model_instance, model_architecture)
     return model_instance
@@ -129,15 +134,13 @@ def pack_gguf_layer(
     tokenizer,
     processor=None,
     image_processor=None,
-    model_type=convert_hf_to_gguf.ModelType.TEXT,
+    model_type=ModelType.TEXT,
+    device="cpu",
+    quant_nontext_module=False,
 ):
     """Export the model to gguf format."""
     global gguf_model_instance_global
-    # if output_dir is not None and os.path.exists(output_dir):
-    #     logger.warning_once(f"{output_dir} already exists, this may cause model conflict")
     if "gguf_model_instance_global" not in globals():
-        config = model.config
-
         gguf_model_instance_global = [
             create_model_class(
                 output_dir,
@@ -145,10 +148,12 @@ def pack_gguf_layer(
                 layer_config,
                 backend,
                 low_cpu_mem_usage=True,
-                model_type=convert_hf_to_gguf.ModelType.TEXT,
+                model_type=ModelType.TEXT,
+                device=device,
+                quant_nontext_module=quant_nontext_module,
             )
         ]
-        if model_type == convert_hf_to_gguf.ModelType.MMPROJ:
+        if model_type == ModelType.MMPROJ:
             gguf_model_instance_global.append(
                 create_model_class(
                     output_dir,
@@ -156,43 +161,43 @@ def pack_gguf_layer(
                     layer_config,
                     backend,
                     low_cpu_mem_usage=True,
-                    model_type=convert_hf_to_gguf.ModelType.MMPROJ,
+                    model_type=ModelType.MMPROJ,
+                    device=device,
+                    quant_nontext_module=quant_nontext_module,
                 )
             )
 
-        if not hasattr(model, "last_layer_name_to_block_name"):
-            block_name_to_last_layer_name = {}
-            block_names = get_block_names(model, quant_vision=True)
-            block_names_flatten = flatten_list(block_names)
-            all_qlayer_name = []
-            for n, m in model.named_modules():
-                if not check_to_quantized(m):
-                    continue
-                all_qlayer_name.append(n)
-                for block_name in block_names_flatten:
-                    block_name_split = block_name.split(".")
-                    name_split = n.split(".")
-                    if (
-                        len(name_split) < len(block_name_split)
-                        or name_split[: len(block_name_split)] != block_name_split
-                    ):
-                        continue
-                    block_name_to_last_layer_name[block_name] = n
-            last_layer_name_to_block_name = {v: k for k, v in block_name_to_last_layer_name.items()}
-            model.last_layer_name_to_block_name = last_layer_name_to_block_name
-            names_in_blocks = []
+    if not hasattr(model, "last_layer_name_to_block_name"):
+        block_name_to_last_layer_name = {}
+        block_names = get_block_names(model, quant_vision=True)
+        block_names_flatten = flatten_list(block_names)
+        all_qlayer_name = []
+        for n, m in model.named_modules():
+            if not check_to_quantized(m):
+                continue
+            all_qlayer_name.append(n)
             for block_name in block_names_flatten:
-                block = get_module(model, block_name)
-                for n, m in block.named_modules():
-                    if check_to_quantized(m):
-                        names_in_blocks.append(m.tmp_name)
-            names_outside_blocks = list(set(layer_config.keys()) - set(names_in_blocks))
-            model.names_outside_blocks = names_outside_blocks
+                block_name_split = block_name.split(".")
+                name_split = n.split(".")
+                if len(name_split) < len(block_name_split) or name_split[: len(block_name_split)] != block_name_split:
+                    continue
+                block_name_to_last_layer_name[block_name] = n
+        last_layer_name_to_block_name = {v: k for k, v in block_name_to_last_layer_name.items()}
+        model.last_layer_name_to_block_name = last_layer_name_to_block_name
+        names_in_blocks = []
+        for block_name in block_names_flatten:
+            block = get_module(model, block_name)
+            for n, m in block.named_modules():
+                if check_to_quantized(m):
+                    names_in_blocks.append(m.global_name)
 
     if name in model.last_layer_name_to_block_name:
         # Packing block
         block = get_module(model, model.last_layer_name_to_block_name[name])
         for gguf_model in gguf_model_instance_global:
+            is_mmproj_model = gguf_model.model_arch == gguf.MODEL_ARCH.MMPROJ
+            if is_mmproj_model != is_mmproj_tensor_name(model.last_layer_name_to_block_name[name]):
+                continue
             gguf_model.current_packing_block = model.last_layer_name_to_block_name[name]
             gguf_model.prepare_tensors()
 
@@ -205,38 +210,45 @@ def pack_gguf_layer(
         if len(model.last_layer_name_to_block_name) == 0:
             for gguf_model in gguf_model_instance_global:
                 gguf_model.current_packing_block = None
-    if name in model.names_outside_blocks:
-        # Packing block
-        for gguf_model in gguf_model_instance_global:
-            gguf_model.current_packing_block = name
-            gguf_model.prepare_tensors()
-
-        layer = get_module(model, name)
-        if hasattr(layer, "weight"):
-            layer.weight = None
-        if hasattr(layer, "bias"):
-            layer.bias = None
-        model.names_outside_blocks.remove(name)
-        if len(model.names_outside_blocks) == 0:
-            for gguf_model in gguf_model_instance_global:
-                gguf_model.current_packing_block = None
 
 
 @torch.inference_mode()
-def save_quantized_as_gguf(output_dir, backend="gguf:q4_0", layer_config=None, vlm=False, **kwargs):
+def save_quantized_as_gguf(
+    output_dir,
+    model=None,
+    backend="gguf:q4_0",
+    layer_config=None,
+    mllm=False,
+    device="cpu",
+    quant_nontext_module=False,
+    **kwargs,
+):
     """Export the model to gguf format."""
     st = time.time()
     global gguf_model_instance_global
 
-    model = kwargs["model"]
     if "gguf_model_instance_global" not in globals():
         gguf_model_instance_global = [
-            create_model_class(output_dir, model, layer_config, backend, model_type=convert_hf_to_gguf.ModelType.TEXT)
+            create_model_class(
+                output_dir,
+                model,
+                layer_config,
+                backend,
+                model_type=ModelType.TEXT,
+                device=device,
+                quant_nontext_module=quant_nontext_module,
+            )
         ]
-        if vlm:
+        if mllm:
             gguf_model_instance_global.append(
                 create_model_class(
-                    output_dir, model, layer_config, backend, model_type=convert_hf_to_gguf.ModelType.MMPROJ
+                    output_dir,
+                    model,
+                    layer_config,
+                    backend,
+                    model_type=ModelType.MMPROJ,
+                    device=device,
+                    quant_nontext_module=quant_nontext_module,
                 )
             )
 

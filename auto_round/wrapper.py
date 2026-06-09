@@ -12,12 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
+from math import ceil
+
 import torch
 import transformers
 from torch.functional import F
 
+import auto_round.envs as envs
 from auto_round.compressors.utils import is_nv_fp
-from auto_round.data_type import get_quant_func
+from auto_round.data_type import get_quant_func, reshape_pad_tensor_by_group_size
 from auto_round.logger import logger
 from auto_round.utils import (
     SUPPORTED_LAYER_TYPES,
@@ -37,42 +41,22 @@ def get_scale_shape(weight, group_size):
 
     Args:
       weight (torch.Tensor): The weight tensor of the layer.
-      group_size (int): The size of the groups for quantization.
+      group_size (int or tuple): The size of the groups for quantization.
 
     Returns:
       The shape of the scale tensor to be used for quantization.
     """
+    if isinstance(group_size, tuple):
+        assert len(weight.shape) == len(group_size), f"Expected group_size is {len(weight.shape)}D but get {group_size}"
+        return (weight.shape[0] // group_size[0], weight.shape[1] // group_size[1])
     if group_size == 0:
         return 1
     elif group_size == -1 or weight.shape[1] < group_size:
         shape = weight.shape[0]
     else:
-        shape = weight.shape[0] * ((weight.shape[1] + group_size - 1) // group_size)
+        shape = weight.shape[0] * ceil(weight.shape[1] / group_size)
 
     return shape
-
-
-def reshape_and_pad_tensor(v, group_size=-1):
-    """Reshapes the tensor based on the group size.
-
-    Args:
-        v (torch.Tensor): The input tensor to be reshaped.
-        group_size (int, optional): The number of elements to group together.
-
-    Returns:
-        torch.Tensor: The reshaped tensor. If padding is applied, the padded tensor is returned.
-    """
-    if group_size == 0:
-        return v.reshape(1, -1)
-    if group_size == -1 or v.shape[1] < group_size:
-        return v
-    if v.shape[1] % group_size == 0:
-        v = v.reshape(-1, group_size)
-    else:
-        pad_len = (v.shape[1] + group_size - 1) // group_size * group_size - v.shape[1]
-        v = torch.nn.functional.pad(v, (0, pad_len))
-        v = v.reshape(-1, group_size)
-    return v
 
 
 class WrapperLinear(torch.nn.Module):
@@ -88,6 +72,8 @@ class WrapperLinear(torch.nn.Module):
         enable_torch_compile (bool): Whether to enable torch compilation.
         device (str): Device on which to run computations (e.g., 'cpu' or 'cuda').
     """
+
+    minmax_scale_bound = (0.0, 1.0)
 
     def __init__(
         self,
@@ -110,6 +96,7 @@ class WrapperLinear(torch.nn.Module):
         """
         super(WrapperLinear, self).__init__()
         self.orig_layer = orig_layer
+        self.orig_layer.iters = kwargs.pop("iters", 200)
         self.disable_opt_rtn = disable_opt_rtn
         self.output_device = device
         self.device = self.orig_layer.tuning_device if hasattr(self.orig_layer, "tuning_device") else device
@@ -141,6 +128,14 @@ class WrapperLinear(torch.nn.Module):
         else:
             self.orig_forward = self.linear_forward if type(self.orig_layer) == torch.nn.Linear else self.conv1d_forward
 
+    @property
+    def weight(self):
+        return self.orig_layer.weight
+
+    @property
+    def bias(self):
+        return self.orig_layer.bias
+
     def _init_tuning_params_and_quant_func(self):
         """Initializes tuning parameters and quantization functions.
 
@@ -154,10 +149,19 @@ class WrapperLinear(torch.nn.Module):
         orig_weight = getattr(orig_layer, "get_weight", lambda: orig_layer.weight)()
         if type(self.orig_layer) == transformers.pytorch_utils.Conv1D:
             orig_weight = orig_weight.t()
-        weight_reshape = reshape_and_pad_tensor(orig_weight.data, orig_layer.group_size)
+        weight_reshape, _, _ = reshape_pad_tensor_by_group_size(orig_weight.data, orig_layer.group_size)
+
         if self.enable_round_tuning:
-            self.weight_min = torch.clamp(weight_reshape.min(1)[0], max=0)
-            self.weight_max = torch.clamp(weight_reshape.max(1)[0], min=0)
+            self.weight_min = (
+                torch.clamp(weight_reshape.amin(dim=(-2, -1)), max=0)
+                if isinstance(orig_layer.group_size, tuple)
+                else torch.clamp(weight_reshape.min(1)[0], max=0)
+            )
+            self.weight_max = (
+                torch.clamp(weight_reshape.amax(dim=(-2, -1)), min=0)
+                if isinstance(orig_layer.group_size, tuple)
+                else torch.clamp(weight_reshape.max(1)[0], min=0)
+            )
         else:
             self.weight_min = None
             self.weight_max = None
@@ -170,18 +174,30 @@ class WrapperLinear(torch.nn.Module):
         self._init_params("max_scale", p_dtype, shape, 1.0, (self.enable_minmax_tuning and self.orig_layer.bits < 16))
 
         self.weight_quant_func, self.data_type = get_quant_func(
-            orig_layer.data_type, orig_layer.bits, orig_layer.sym, self.disable_opt_rtn
+            orig_layer.data_type,
+            orig_layer.bits,
+            orig_layer.sym,
+            self.disable_opt_rtn,
+            orig_layer.group_size,
+            iters=orig_layer.iters,
         )
         if self.enable_torch_compile:
             self.weight_quant_func = compile_func(self.weight_quant_func, self.device)
 
         if self.enable_act_quant:
             self.act_quant_func, self.act_data_type = get_quant_func(
-                orig_layer.act_data_type, orig_layer.act_bits, orig_layer.act_sym, self.disable_opt_rtn
+                orig_layer.act_data_type,
+                orig_layer.act_bits,
+                orig_layer.act_sym,
+                disable_opt_rtn=True,
+                iters=orig_layer.iters,
             )
             if self.enable_torch_compile:
                 self.act_quant_func = compile_func(self.act_quant_func, self.device)
-            self._init_params("act_max_scale", p_dtype, (1), 1.0, not orig_layer.act_dynamic)
+            self._init_params(
+                "act_max_scale", p_dtype, (1), 1.0, envs.AR_ENABLE_ACT_MINMAX_TUNING or (not orig_layer.act_dynamic)
+            )
+            self._init_params("act_min_scale", p_dtype, (1), 1.0, envs.AR_ENABLE_ACT_MINMAX_TUNING)
 
         # Bias tuning
         if self.enable_norm_bias_tuning:
@@ -222,8 +238,9 @@ class WrapperLinear(torch.nn.Module):
         """
         if self.orig_layer.bits >= 16:
             return self.orig_layer.weight, None, None
-        min_scale.data.clamp_(0, 1.0)
-        max_scale.data.clamp_(0, 1.0)
+        min_bound, max_bound = self.minmax_scale_bound
+        min_scale.data.clamp_(min_bound, max_bound)
+        max_scale.data.clamp_(min_bound, max_bound)
         weight = self.orig_layer.weight
         if weight.device.type == "meta":
             weight = self.orig_layer.get_weight().to(self.device)
@@ -234,6 +251,8 @@ class WrapperLinear(torch.nn.Module):
         if hasattr(self.orig_layer, "super_bits"):
             quant_kwargs["super_bits"] = self.orig_layer.super_bits
             quant_kwargs["super_group_size"] = self.orig_layer.super_group_size
+        if hasattr(self, "_extra_quant_kwargs"):
+            quant_kwargs.update(self._extra_quant_kwargs())
 
         weight_q, scale, zp = self.weight_quant_func(
             weight.to(self.device),
@@ -247,8 +266,9 @@ class WrapperLinear(torch.nn.Module):
             tensor_max=self.weight_max,
             data_type=self.data_type,
             q_scale_thresh=self.q_scale_thresh,
-            imatrix=self.orig_layer.imatrix if hasattr(self.orig_layer, "imatrix") else None,
+            imatrix=self.orig_layer.imatrix.to(weight.device) if hasattr(self.orig_layer, "imatrix") else None,
             global_scale=getattr(self, "weight_global_scale", None),
+            init_scale=getattr(self, "init_scale", None),
             **quant_kwargs,
         )
         weight_q = weight_q.to(weight.dtype)
@@ -256,7 +276,7 @@ class WrapperLinear(torch.nn.Module):
             weight_q = weight_q.t()
         return weight_q, scale, zp
 
-    def _qdq_act(self, x, act_max_scale, act_max=None):
+    def _qdq_act(self, x, act_min_scale=torch.tensor(1.0), act_max_scale=torch.tensor(1.0), act_max=None):
         """Quantizes and dequantizes activations.
 
         Args:
@@ -268,6 +288,8 @@ class WrapperLinear(torch.nn.Module):
             tuple: Quantized activation, scale, and zero point.
         """
         act_max_scale.data.clamp_(0, 1.0)
+        act_min_scale.data.clamp_(0, 1.0)
+        env_act_scale = envs.AR_ACT_SCALE  # fixed activation ratio,prioritize to use this one if set
         x, scale, zp = self.act_quant_func(
             x,
             bits=self.orig_layer.act_bits,
@@ -275,8 +297,9 @@ class WrapperLinear(torch.nn.Module):
             scale_dtype=self.orig_layer.scale_dtype,
             q_scale_thresh=self.q_scale_thresh,
             data_type=self.act_data_type,
-            max_scale=act_max_scale,
-            tensor_max=act_max,
+            tensor_max=act_max,  # for static
+            max_scale=act_max_scale if math.isclose(env_act_scale, 1.0, rel_tol=1e-6) else env_act_scale,
+            min_scale=act_min_scale if math.isclose(env_act_scale, 1.0, rel_tol=1e-6) else env_act_scale,
             global_scale=getattr(self, "input_global_scale", None),
         )
         return x, scale, zp
@@ -338,14 +361,17 @@ class WrapperLinear(torch.nn.Module):
                     name = "w_" + key
                     setattr(self.orig_layer, name, attr_dict[key].to("cpu"))
 
-        if isinstance(scale, dict):
-            _set_dict_attr(scale, "scale")
-        elif scale is None:
-            self.orig_layer.scale = None
-        elif scale.numel() > 1:
-            self.orig_layer.scale = scale.reshape(shape[0], -1).to("cpu")
+        if not isinstance(self.orig_layer.group_size, tuple):
+            if isinstance(scale, dict):
+                _set_dict_attr(scale, "scale")
+            elif scale is None:
+                self.orig_layer.scale = None
+            elif scale.numel() > 1:
+                self.orig_layer.scale = scale.reshape(shape[0], -1).to("cpu")
+            else:
+                self.orig_layer.scale = scale.view(-1).to("cpu")
         else:
-            self.orig_layer.scale = scale.view(-1).to("cpu")
+            self.orig_layer.scale = scale.to("cpu")
 
         if zp is not None:
             if isinstance(zp, dict):
@@ -392,7 +418,10 @@ class WrapperLinear(torch.nn.Module):
                     elif self.orig_layer.act_group_size == -1:
                         tmp_shape = (act_max.shape[0], 1)
                     _, act_scale, _ = self._qdq_act(
-                        torch.zeros(tmp_shape).to(self.device), act_max_scale=self.act_max_scale, act_max=act_max
+                        torch.zeros(tmp_shape).to(self.device),
+                        act_min_scale=self.act_min_scale,
+                        act_max_scale=self.act_max_scale,
+                        act_max=act_max,
                     )
                     self.orig_layer.act_max = self.orig_layer.act_max * act_max_scale.item()
                     self.orig_layer.act_max = self.orig_layer.act_max.to("cpu")
@@ -402,6 +431,8 @@ class WrapperLinear(torch.nn.Module):
 
             self.orig_layer.q_scale_thresh = self.q_scale_thresh
             self.orig_layer.data_type = self.data_type
+            self.orig_layer.act_min_scale = self.act_min_scale
+            self.orig_layer.act_max_scale = self.act_max_scale
 
             self.orig_layer.act_data_type = self.act_data_type
             self.orig_layer.act_quant_func = self.act_quant_func
@@ -470,13 +501,28 @@ class WrapperLinear(torch.nn.Module):
         Returns:
             torch.Tensor: Output tensor after applying the wrapped layer.
         """
-        # logger.info(self.orig_layer.tmp_name)
+        # logger.info(self.orig_layer.global_name)
         x = x.to(self.device)
         weight_q, *_ = self._qdq_weight(self.value, self.min_scale, self.max_scale)
 
         if self.enable_act_quant:
+            # Run orig_layer's forward_pre_hooks (e.g., online Hadamard transform)
+            # BEFORE activation quantization, to match inference behavior in WrapperWALayer.
+            for hook in self.orig_layer._forward_pre_hooks.values():
+                result = hook(self.orig_layer, (x,))
+                if result is not None:
+                    x = result[0] if isinstance(result, tuple) else result
             act_max = self.orig_layer.act_max if hasattr(self.orig_layer, "act_max") else None
-            x, _, _ = self._qdq_act(x, act_max_scale=self.act_max_scale, act_max=act_max)
+            x, _, _ = self._qdq_act(
+                x, act_max_scale=self.act_max_scale, act_min_scale=self.act_min_scale, act_max=act_max
+            )
+        elif len(self.orig_layer._forward_pre_hooks) > 0:
+            # Even without act_quant, run pre-hooks for online Hadamard correctness
+            # (when fuse_online_to_weight=False, pre-hooks transform activations).
+            for hook in self.orig_layer._forward_pre_hooks.values():
+                result = hook(self.orig_layer, (x,))
+                if result is not None:
+                    x = result[0] if isinstance(result, tuple) else result
 
         # pylint: disable=not-callable
         bias = self.orig_layer.bias
@@ -486,10 +532,19 @@ class WrapperLinear(torch.nn.Module):
             bias, _, _ = self._qdq_bias(bias, self.bias_v)
 
         output = self.orig_forward(x, weight_q, bias).to(self.output_device)
+
+        # Execute post-hooks from orig_layer (e.g., v_proj per-head Hadamard
+        # when online rotation is not fused into weights).
+        for hook in self.orig_layer._forward_hooks.values():
+            hook_result = hook(self.orig_layer, (x,), output)
+            if hook_result is not None:
+                output = hook_result
+
         return output
 
 
 class WrapperWALayer(torch.nn.Module):
+
     def __init__(self, orig_layer, enable_torch_compile=False, device="cpu"):
         super(WrapperWALayer, self).__init__()
         self.orig_layer = orig_layer
@@ -502,17 +557,59 @@ class WrapperWALayer(torch.nn.Module):
             self.act_quant_func = compile_func(self.act_quant_func, self.device)
         self.extra_repr_org = orig_layer.extra_repr
 
+        # Steal forward_pre_hooks from orig_layer (e.g., Hadamard transform hooks)
+        # and remove them from orig_layer so they won't fire again inside orig_layer.forward().
+        # We will run them explicitly in our forward() BEFORE activation quantization.
+        self._stolen_pre_hooks = list(orig_layer._forward_pre_hooks.values())
+        orig_layer._forward_pre_hooks.clear()
+
+    @property
+    def weight(self):
+        """Exposes the weight of the wrapped layer for external access."""
+        return self.orig_layer.weight
+
+    @property
+    def bias(self):
+        """Exposes the bias of the wrapped layer for external access."""
+        return self.orig_layer.bias
+
     def forward(self, x):
+        # 1) Run stolen pre_hooks first (e.g., online Hadamard) → smooths activation
+        for hook in self._stolen_pre_hooks:
+            result = hook(self.orig_layer, (x,))
+            if result is not None:
+                x = result[0] if isinstance(result, tuple) else result
+
+        # 2) Activation quantization on the smoothed activation
+        import auto_round.envs as envs
+
+        act_scale = envs.AR_ACT_SCALE
         act_max = self.orig_layer.act_max if hasattr(self.orig_layer, "act_max") else None
-        x, _, _ = self.orig_layer.act_quant_func(
-            x,
-            bits=self.orig_layer.act_bits,
-            group_size=self.orig_layer.act_group_size,
-            scale_dtype=self.orig_layer.scale_dtype,
-            q_scale_thresh=self.orig_layer.q_scale_thresh,
-            data_type=self.orig_layer.act_data_type,
-            tensor_max=act_max,
-        )
+
+        max_scale = self.orig_layer.act_max_scale if math.isclose(act_scale, 1.0, rel_tol=1e-6) else act_scale
+        min_scale = self.orig_layer.act_min_scale if math.isclose(act_scale, 1.0, rel_tol=1e-6) else act_scale
+        if act_max is None:
+            x, _, _ = self.orig_layer.act_quant_func(
+                x,
+                bits=self.orig_layer.act_bits,
+                group_size=self.orig_layer.act_group_size,
+                scale_dtype=self.orig_layer.scale_dtype,
+                q_scale_thresh=self.orig_layer.q_scale_thresh,
+                data_type=self.orig_layer.act_data_type,
+                min_scale=min_scale,
+                max_scale=max_scale,
+            )
+        else:
+            x, _, _ = self.orig_layer.act_quant_func(
+                x,
+                bits=self.orig_layer.act_bits,
+                group_size=self.orig_layer.act_group_size,
+                scale_dtype=self.orig_layer.scale_dtype,
+                q_scale_thresh=self.orig_layer.q_scale_thresh,
+                data_type=self.orig_layer.act_data_type,
+                act_max=act_max,
+            )
+        # 3) Linear computation via orig_layer (pre_hooks already removed, no double execution)
         return self.orig_layer.forward(x)
 
     def extra_repr(self):
@@ -537,9 +634,9 @@ class WrapperLayerNorm(torch.nn.Module):
         weight_dtype = torch.float32
         self.q_scale_thresh = 1e-5
         self.v = torch.nn.Parameter(
-            reshape_and_pad_tensor(
+            reshape_pad_tensor_by_group_size(
                 torch.zeros(self.orig_layer.weight.shape, device=self.device, dtype=weight_dtype), self.group_size
-            ),
+            )[0],
             requires_grad=True,
         )
         self.params = {"v": self.v}
@@ -588,9 +685,9 @@ class WrapperLlamaNorm(torch.nn.Module):
         weight_dtype = torch.float32
         self.q_scale_thresh = 1e-5
         self.v = torch.nn.Parameter(
-            reshape_and_pad_tensor(
+            reshape_pad_tensor_by_group_size(
                 torch.zeros(self.orig_layer.weight.shape, device=self.device, dtype=weight_dtype), self.group_size
-            ),
+            )[0],
             requires_grad=True,
         )
         self.params = {"v": self.v}
@@ -628,6 +725,7 @@ NORM_MAPPING["Qwen2RMSNorm"] = WrapperLlamaNorm
 NORM_MAPPING["Phi3RMSNorm"] = WrapperLlamaNorm
 NORM_MAPPING["MistralRMSNorm"] = WrapperLlamaNorm
 NORM_MAPPING["Qwen3RMSNorm"] = WrapperLlamaNorm
+NORM_MAPPING["Qwen3_5MoeRMSNorm"] = WrapperLlamaNorm
 
 
 class WrapperMultiblock(torch.nn.Module):
@@ -641,10 +739,10 @@ class WrapperMultiblock(torch.nn.Module):
         super(WrapperMultiblock, self).__init__()
         self.layers = torch.nn.ModuleList(module_list)
 
-    def forward(self, x, **kwargs):
+    def forward(self, x, *args, **kwargs):
         hidden_states = x
         for idx, decoder_layer in enumerate(self.layers):
-            layer_outputs = decoder_layer(hidden_states, **kwargs)
+            layer_outputs = decoder_layer(hidden_states, *args, **kwargs)
             hidden_states = layer_outputs
             if isinstance(hidden_states, tuple) or isinstance(hidden_states, list):
                 hidden_states = layer_outputs[0]
@@ -652,7 +750,13 @@ class WrapperMultiblock(torch.nn.Module):
 
 
 def wrapper_block(
-    block, enable_minmax_tuning, enable_norm_bias_tuning, enable_torch_compile=False, device="cpu", **kwargs
+    block,
+    enable_minmax_tuning,
+    enable_norm_bias_tuning,
+    enable_torch_compile=False,
+    device="cpu",
+    wrapper_cls=WrapperLinear,
+    **kwargs,
 ):
     """Wraps the layers in the given block with a custom Wrapper module.
 
@@ -673,7 +777,7 @@ def wrapper_block(
             if not check_to_quantized(m):
                 unquantized_layers.append(n)
                 continue
-            new_m = WrapperLinear(
+            new_m = wrapper_cls(
                 m,
                 enable_minmax_tuning=enable_minmax_tuning,
                 enable_norm_bias_tuning=enable_norm_bias_tuning,
@@ -715,6 +819,19 @@ def unwrapper_layer(model, layer, layer_name, best_params):
 
     if hasattr(layer, "orig_layer"):
         orig_layer = layer.unwrapper(best_params)
+        act_max = getattr(orig_layer, "act_max", None)
+        act_scale = getattr(orig_layer, "act_scale", None)
+        if (
+            "lm_head" in layer_name
+            and getattr(layer, "enable_act_quant", False)
+            and not getattr(orig_layer, "act_dynamic", True)
+            and act_scale is not None
+            and act_max is None
+        ):
+            logger.warning_once(
+                "Static activation quantization for lm_head is not fully supported yet. "
+                "lm_head activation statistics are missing, so activation scale falls back to unit scale."
+            )
         orig_layer = orig_layer.to("cpu")
         set_module(model, layer_name, orig_layer)
 

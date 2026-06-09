@@ -14,72 +14,167 @@
 
 import copy
 import os
+from typing import Callable, Union
 
 import torch
 
-from auto_round.compressors.utils import is_mx_fp, is_nv_fp, is_standard_fp, is_static_wfp8afp8
-from auto_round.export.export_to_llmcompressor.config import quantization_config
-from auto_round.export.export_to_llmcompressor.export_to_fp import save_quantized_as_fp
-from auto_round.export.export_to_llmcompressor.export_to_static_fp import save_quantized_as_static_fp
+from auto_round.export.utils import is_immediate_saving_mode, save_model
 from auto_round.logger import logger
 from auto_round.utils import (
+    SUPPORTED_LAYER_TYPES,
+    check_to_quantized,
     copy_python_files_from_model_cache,
-    detect_device,
+    get_major_device,
     get_module,
     set_module,
+    unsupported_meta_device,
 )
 from auto_round.wrapper import WrapperWALayer
 
 
+def _get_weight_scheme_strategy(group_size):
+    if group_size == 0:
+        return "tensor"
+    if group_size == -1:
+        return "channel"
+    if isinstance(group_size, tuple):
+        return "block"
+    if isinstance(group_size, int):
+        return "group"
+    return None
+
+
+def _get_act_scheme_strategy(group_size):
+    if group_size == 0:
+        return "tensor"
+    if group_size == -1:
+        return "token"
+    if isinstance(group_size, int):
+        return "group"
+    return None
+
+
+def _get_scheme_type(data_type):
+    if "int" in data_type:
+        return "int"
+    if "fp" in data_type or "float" in data_type:
+        return "float"
+    raise NotImplementedError("only support `int` and `fp` data type")
+
+
+def construct_ct_scheme(layer):
+    from compressed_tensors.quantization import QuantizationArgs, QuantizationScheme  # pylint: disable=E0401
+
+    weights_args = QuantizationArgs(
+        num_bits=layer.bits,
+        type=_get_scheme_type(layer.data_type),
+        symmetric=layer.sym,
+        dynamic=False,
+        group_size=layer.group_size if _get_weight_scheme_strategy(layer.group_size) == "group" else None,
+        strategy=_get_weight_scheme_strategy(layer.group_size),
+        block_structure=layer.group_size if _get_weight_scheme_strategy(layer.group_size) == "block" else None,
+    )
+    # Weight-only quantization (W4A16, W8A16, etc.): no activation quantization
+    if layer.act_bits >= 16 or layer.act_data_type is None:
+        activations_args = None
+    else:
+        activations_args = QuantizationArgs(
+            num_bits=layer.act_bits,
+            type=_get_scheme_type(layer.act_data_type),
+            symmetric=layer.act_sym,
+            dynamic=layer.act_dynamic,
+            group_size=layer.act_group_size if _get_act_scheme_strategy(layer.act_group_size) == "group" else None,
+            strategy=_get_act_scheme_strategy(layer.act_group_size),
+        )
+    scheme = QuantizationScheme(
+        targets=[layer.__class__.__name__],
+        weights=weights_args,
+        input_activations=activations_args,
+    )
+    return scheme
+
+
+def _get_quant_format(model):
+    for n, m in model.named_modules():
+        if hasattr(m, "quantization_scheme") and hasattr(m.quantization_scheme, "format"):
+            return m.quantization_scheme.format
+    return None
+
+
+def _compress_and_set_format(layer, scheme, device=None):
+    """Compress a layer and set its quantization format.
+
+    Compatible with multiple compressed_tensors versions.
+    """
+    try:
+        # Newer compressed_tensors export path
+        from compressed_tensors.compressors import compress_module as _compress_module  # pylint: disable=E0401
+    except ImportError:
+        try:
+            # Older versions expose this from module path only
+            from compressed_tensors.compressors.base import compress_module as _compress_module  # pylint: disable=E0401
+        except ImportError as e:
+            logger.error(
+                "Unable to import compress_module from compressed_tensors "
+                "(tried compressed_tensors.compressors and "
+                "compressed_tensors.compressors.base). "
+                "Please install/upgrade compressed-tensors."
+            )
+            raise ImportError(
+                "compress_module not found in compressed_tensors. " "Install a compatible version."
+            ) from e
+    _compress_module(layer)
+
+
+def pack_layer(name, model, device=None):
+    from compressed_tensors.quantization import QuantizationStatus  # pylint: disable=E0401
+
+    layer = get_module(model, name)
+    if type(layer) not in SUPPORTED_LAYER_TYPES and not isinstance(layer, WrapperWALayer):  ##already packed
+        return
+
+    if hasattr(layer, "orig_layer"):  # revert WrapperWALayer for offline usage
+        wp_layer = layer
+        layer = wp_layer.orig_layer
+        set_module(model, name, layer)
+
+    if not check_to_quantized(layer):
+        return
+
+    if hasattr(layer, "quantization_status") and layer.quantization_status == QuantizationStatus.COMPRESSED:
+        return
+
+    # explicitly obtain the underlying device to prevent RuntimeError mismatched tensors
+    weight_device = layer.weight.device
+
+    scheme = construct_ct_scheme(layer)
+    setattr(layer, "quantization_scheme", scheme)
+    setattr(layer, "weight_scale", torch.nn.Parameter(layer.scale.to(weight_device)))
+    if not isinstance(layer.zp, torch.Tensor):
+        if layer.sym:
+            zp = torch.full_like(layer.weight_scale, 0).to(torch.int8)
+        else:
+            zp = torch.full_like(layer.weight_scale, layer.zp).to(torch.int8)
+    else:
+        zp = layer.zp
+
+    setattr(layer, "weight_zero_point", torch.nn.Parameter(zp.to(weight_device), requires_grad=False))
+    delattr(layer, "scale")
+
+    _compress_and_set_format(layer, scheme, device)
+
+
 @torch.no_grad()
-def recover_qweight(qdq_weight, scale):
-    """
-    Recover the quantized weight to its original floating-point representation.
-
-    Args:
-        qdq_weight (torch.Tensor): The quantized weight tensor.
-        scale (float): The scale factor used for quantization.
-
-    Returns:
-        torch.Tensor: The recovered floating-point weight tensor.
-    """
-    return (qdq_weight / scale).to(torch.int8)
-
-
-def pack_layer(layer_name, model, backend, device=None):
-    """
-    Packs a model layer for quantization based on its type and configuration.
-
-    This function retrieves the specified layer from the model, checks its
-    compatibility for quantization, and replaces it with a quantized version
-    if applicable. The quantization process depends on the layer's bit-width,
-    group size, symmetry, and activation bits.
-
-    Args:
-        layer_name (str): The name of the layer to be packed.
-        model (torch.nn.Module): The model containing the layer.
-        backend (str): The backend framework to be used for quantization.
-
-    Returns:
-        None: The function modifies the model in place.
-    """
-    if is_nv_fp(backend) or is_mx_fp(backend):
-        from auto_round.export.export_to_llmcompressor.export_to_fp import pack_layer
-
-        return pack_layer(layer_name, model, backend, device)
-
-    if is_static_wfp8afp8(backend):
-        from auto_round.export.export_to_llmcompressor.export_to_static_fp import pack_layer
-
-        return pack_layer(layer_name, model, backend, device)
-
-    ## passed as no other llm_compressor format is supported yet
-    logger.warning("No other llm_compressor packing format(except NVFP&MXFP) is supported yet, skip packing")
-    return
-
-
-@torch.no_grad()
-def save_quantized_as_llmcompressor(output_dir: str, inplace: bool = True, **kwargs) -> torch.nn.Module:
+def save_quantized_as_llmcompressor(
+    output_dir: str,
+    model: torch.nn.Module = None,
+    tokenizer: Callable = None,
+    layer_config: dict = None,
+    inplace: bool = True,
+    device: Union[str, torch.device] = "cpu",
+    serialization_dict: dict = None,
+    **kwargs,
+) -> torch.nn.Module:
     """
     Save a quantized model in the LLM-Compressor format.
 
@@ -103,19 +198,12 @@ def save_quantized_as_llmcompressor(output_dir: str, inplace: bool = True, **kwa
     Returns:
         torch.nn.Module: The quantized model that was saved.
     """
+    from compressed_tensors.quantization import QuantizationConfig  # pylint: disable=E0401
 
-    backend = kwargs.get("backend", None)
-    if is_nv_fp(backend) or is_mx_fp(backend):
-        return save_quantized_as_fp(output_dir, inplace=inplace, **kwargs)
-
-    if is_static_wfp8afp8(backend):
-        return save_quantized_as_static_fp(output_dir, **kwargs)
-
-    model = kwargs.get("model", None)
     safe_serialization = kwargs.get("safe_serialization", True)
-    tokenizer = kwargs.get("tokenizer", None)
     processor = kwargs.get("processor", None)
-    if output_dir is not None and os.path.exists(output_dir):
+    immediate_saving = is_immediate_saving_mode(model, serialization_dict)
+    if output_dir is not None and os.path.exists(output_dir) and not immediate_saving:
         logger.warning(f"{output_dir} already exists, this may cause model conflict")
     if not inplace:
         model = copy.deepcopy(model.to("cpu"))
@@ -127,32 +215,22 @@ def save_quantized_as_llmcompressor(output_dir: str, inplace: bool = True, **kwa
         processor.save_pretrained(output_dir)
 
     # generate q_weight
-    device = detect_device()
-    for n, m in model.named_modules():
-        if isinstance(m, WrapperWALayer):
-            m = m.orig_layer
-            q_weight = recover_qweight(m.weight.to(device), m.scale.to(device)).to("cpu")
-            delattr(m, "weight")
-            setattr(m, "weight", torch.nn.Buffer(q_weight))
-            setattr(m, "weight_scale", torch.nn.Buffer(m.scale))
+    device = get_major_device(device)
+    if not unsupported_meta_device(model):
+        for n, m in model.named_modules():
+            pack_layer(n, model, device)
 
-    # replace WrapperWALayer with orig_layer
-    candidates = []
-    for n, m in model.named_modules():
-        if isinstance(m, WrapperWALayer):
-            candidates.append(n)
-    for n in candidates:
-        set_module(model, n, get_module(model, n).orig_layer)
+    quant_format = _get_quant_format(model)
+    quantization_config = QuantizationConfig.from_pretrained(model, format=quant_format)
+    model.config.quantization_config = quantization_config.to_dict()
+
+    if output_dir is None:
+        return model
 
     # save model.config, model.state_dict()
-    model.config.quantization_config = quantization_config
     model.config.save_pretrained(output_dir)
-    try:
-        model.save_pretrained(output_dir, safe_serialization=safe_serialization)
-    except ValueError as e:
-        if hasattr(model, "generation_config"):
-            setattr(model.generation_config, "do_sample", True)
-        model.save_pretrained(output_dir, safe_serialization=safe_serialization)
+
+    save_model(model, output_dir, safe_serialization=safe_serialization, immediate_saving=immediate_saving)
 
     try:
         copy_python_files_from_model_cache(model, output_dir)

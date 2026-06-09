@@ -16,9 +16,8 @@ import copy
 import json
 import os
 import sys
-from concurrent.futures import ThreadPoolExecutor
+from typing import Callable, Union
 
-import threadpoolctl as tctl
 import torch
 import transformers
 from tqdm import tqdm
@@ -26,7 +25,7 @@ from tqdm import tqdm
 from auto_round.data_type.utils import reshape_pad_tensor_by_group_size, revert_tensor_by_pad
 from auto_round.export.export_to_autoround.export_to_fp8 import FP8QLinear
 from auto_round.export.export_to_llmcompressor.config import check_compressed_tensors_supported
-from auto_round.export.utils import save_model
+from auto_round.export.utils import is_immediate_saving_mode, save_model
 from auto_round.utils import (
     SUPPORTED_LAYER_TYPES,
     check_start_with_block_name,
@@ -34,6 +33,7 @@ from auto_round.utils import (
     copy_python_files_from_model_cache,
     get_module,
     get_packing_device,
+    is_gaudi2,
     logger,
     set_module,
     unsupported_meta_device,
@@ -57,75 +57,30 @@ def pack_layer(layer_name: str, model: torch.nn.Module, data_type: str, device: 
     Returns:
         None: The function modifies the model in place.
     """
-    packing_device = get_packing_device(device)
-    layer = get_module(model, layer_name)
-    if hasattr(layer, "orig_layer"):
-        layer = layer.orig_layer
+    from auto_round.export.export_to_autoround.export_to_fp8 import pack_layer as fp8_pack_layer
 
-    if type(layer) not in SUPPORTED_LAYER_TYPES:  ##already packed
-        return
-
-    if not check_to_quantized(layer):
-        return
-
-    orig_device = layer.weight.device
-    scale = layer.scale.view(-1)
-    zp = layer.zp
-    weight = layer.weight
-    weight, orig_shape, pad_len = reshape_pad_tensor_by_group_size(weight, layer.group_size)
-    act_scale = layer.act_scale.view(-1) if hasattr(layer, "act_scale") else None
-    torch_dtype = torch.float8_e4m3fn
-    if "fp8_e5m2" in data_type:
-        torch_dtype = torch.float8_e5m2
-    info = torch.finfo(torch_dtype)
-    if zp is not None:
-        if isinstance(zp, torch.Tensor):
-            zp = zp.to(packing_device)
-        q_weight = weight.to(packing_device) / scale.to(packing_device).unsqueeze(-1) + zp
-    else:
-        q_weight = weight.to(packing_device) / scale.to(packing_device).unsqueeze(-1)
-    q_weight = revert_tensor_by_pad(q_weight, orig_shape=orig_shape, pad_len=pad_len)
-    q_weight = torch.clamp(q_weight, info.min, info.max)
-    q_weight = q_weight.to(torch_dtype)
-    if type(layer) == torch.nn.Linear:
-        in_features = layer.in_features
-        out_features = layer.out_features
-    elif type(layer) == transformers.pytorch_utils.Conv1D:
-        in_features = layer.weight.shape[0]
-        out_features = layer.weight.shape[1]
-    bias = layer.bias
-    my_linear = FP8QLinear(
-        in_features,
-        out_features,
-        weight=q_weight,
-        weight_scale=scale,
-        bias=bias,
-        weight_zp=zp,
-        input_scale=act_scale,
-        dtype=model.dtype,
-    )
-    if len(my_linear.weight_scale.shape) and my_linear.weight_scale.shape[0] != 1:
-        my_linear.weight_scale = my_linear.weight_scale.reshape(-1, 1)
-
-    my_linear.to(orig_device)
-    set_module(model, layer_name, my_linear)
+    fp8_pack_layer(layer_name, model, data_type, device, unsqueeze=True)
 
 
-def _construct_kv_scheme():
-    """Construct the default KV cache quantization scheme for FP8_STATIC export."""
+def _construct_fp8_args():
     from compressed_tensors.quantization import (  # pylint: disable=E0401
         QuantizationArgs,
         QuantizationStrategy,
         QuantizationType,
     )
 
-    default_kv_scheme = QuantizationArgs(
+    return QuantizationArgs(
         num_bits=8,
         type=QuantizationType.FLOAT,
         strategy=QuantizationStrategy.TENSOR,
         symmetric=True,
         dynamic=False,
     )
+
+
+def _construct_kv_scheme():
+    """Construct the default KV cache quantization scheme for FP8_STATIC export."""
+    default_kv_scheme = _construct_fp8_args()
 
     logger.warning_once(
         "Using default KV cache scheme: %s. "
@@ -144,7 +99,66 @@ def _use_fp8_kv(static_kv_dtype: str | None) -> bool:
     return False
 
 
-def save_quantized_as_static_fp(output_dir: str, inplace: bool = True, **kwargs) -> torch.nn.Module:
+def _use_fp8_attention(static_attention_dtype: str | None) -> bool:
+    """Return True if static attention should use FP8."""
+    if static_attention_dtype in ("fp8", "float8_e4m3fn"):
+        logger.warning_once("Exporting model with static attention in FP8 dtype.")
+        return True
+    return False
+
+
+def _get_attention_targets(model: torch.nn.Module) -> list[str]:
+    from compressed_tensors.quantization.lifecycle.initialize import is_attention_module  # pylint: disable=E0401
+
+    attention_targets = []
+    for module in model.modules():
+        if is_attention_module(module):
+            target = type(module).__name__
+            if target not in attention_targets:
+                attention_targets.append(target)
+    return attention_targets
+
+
+def _append_attention_group(config_groups: dict, model: torch.nn.Module) -> None:
+    from compressed_tensors.quantization import QuantizationScheme  # pylint: disable=E0401
+
+    attention_targets = _get_attention_targets(model)
+    if len(attention_targets) == 0:
+        logger.warning("Skipping FP8 attention config group because no attention modules were detected.")
+        return
+
+    group_name = f"group_{len(config_groups)}"
+    config_groups[group_name] = QuantizationScheme(
+        targets=attention_targets,
+        input_activations=_construct_fp8_args(),
+        weights=None,
+    )
+
+
+def _configure_gaudi2_fp8_dtype(quantization_config: dict) -> None:
+    """Configure FP8 dtype flavor for Intel Gaudi2 hardware compatibility."""
+    _GAUDI2_FP8_DTYPE_FLAVOR = "float8_e4m3fnuz"
+
+    if is_gaudi2():
+        quantization_config["fp8_dtype_flavor"] = _GAUDI2_FP8_DTYPE_FLAVOR
+        logger.warning_once(
+            (
+                "Running on Intel Gaudi2 hardware."
+                f" Setting FP8 dtype flavor to {_GAUDI2_FP8_DTYPE_FLAVOR} for compatibility."
+            )
+        )
+
+
+def save_quantized_as_static_fp(
+    output_dir: str,
+    model: torch.nn.Module = None,
+    tokenizer: Callable = None,
+    layer_config: dict = None,
+    inplace: bool = True,
+    device: Union[str, torch.device] = "cpu",
+    serialization_dict: dict = None,
+    **kwargs,
+) -> torch.nn.Module:
     """
     Saves a quantized model of FP8_STATIC scheme in the llm-compressor format.
 
@@ -166,36 +180,20 @@ def save_quantized_as_static_fp(output_dir: str, inplace: bool = True, **kwargs)
     Raises:
         ValueError: If the backend is not supported.
     """
-    model = kwargs["model"]
     safe_serialization = True if "safe_serialization" not in kwargs.keys() else kwargs["safe_serialization"]
     if not inplace:
         model = copy.deepcopy(model.to("cpu"))
 
-    layer_config = kwargs["layer_config"]
-    tokenizer = kwargs.get("tokenizer", None)
     processor = kwargs.get("processor", None)
-    device = kwargs.get("device", None)
     image_processor = kwargs.get("image_processor", None)
 
     names = list(layer_config.keys())
-    max_workers = 1
-    if not torch.cuda.is_available() and not torch.xpu.is_available():
-        max_workers = 2  ## 2 with cuda packing will cause hang occasionally
     if not unsupported_meta_device(model):
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            with tqdm(total=len(names), leave=True) as pbar:
-
-                def wrapper(name):
-                    pbar.set_description(f"packing {name}")
-                    with tctl.threadpool_limits(limits=1):
-                        pack_layer(name, model, kwargs.get("data_type", "fp8"), device)
-                    pbar.update(1)
-
-                for _ in executor.map(wrapper, names):
-                    pass
+        for name in tqdm(names, desc="packing", leave=True):
+            pack_layer(name, model, serialization_dict.get("data_type", "fp8"), device)
 
     # Get llm-compressor format config
-    check_compressed_tensors_supported()
+    check_compressed_tensors_supported(raise_error=True)
     from compressed_tensors.quantization import (  # pylint: disable=E0401
         QuantizationArgs,
         QuantizationConfig,
@@ -205,17 +203,17 @@ def save_quantized_as_static_fp(output_dir: str, inplace: bool = True, **kwargs)
         QuantizationType,
     )
 
-    group_size = kwargs["serialization_dict"]["group_size"]
+    group_size = serialization_dict["group_size"]
     if group_size == -1:
         strategy = QuantizationStrategy.CHANNEL
     elif group_size == 0:
         strategy = QuantizationStrategy.TENSOR
     else:
         strategy = QuantizationStrategy.GROUP
-    if kwargs["serialization_dict"]["act_group_size"] != 0:
+    if serialization_dict["act_group_size"] != 0:
         logger.error(
             f"scheme FP8_STATIC export to llm_compressor format only support for act_group_size 0,"
-            f" but got {kwargs['serialization_dict']['act_group_size']}, please check."
+            f" but got {serialization_dict['act_group_size']}, please check."
         )
         sys.exit(-1)
     scheme_args = dict(
@@ -226,13 +224,7 @@ def save_quantized_as_static_fp(output_dir: str, inplace: bool = True, **kwargs)
             symmetric=True,
             dynamic=False,
         ),
-        input_activations=QuantizationArgs(
-            num_bits=8,
-            type=QuantizationType.FLOAT,
-            strategy=QuantizationStrategy.TENSOR,
-            symmetric=True,
-            dynamic=False,
-        ),
+        input_activations=_construct_fp8_args(),
     )
     targets = ["Linear"]
     ignore = []
@@ -242,14 +234,24 @@ def save_quantized_as_static_fp(output_dir: str, inplace: bool = True, **kwargs)
     config_groups = {}
     scheme = QuantizationScheme(targets=targets, **scheme_args)
     config_groups["group_0"] = scheme
+    if _use_fp8_attention(serialization_dict.get("static_attention_dtype", None)):
+        _append_attention_group(config_groups, model)
     quantization_config = QuantizationConfig(
         config_groups=config_groups,
-        kv_cache_scheme=_construct_kv_scheme() if _use_fp8_kv(kwargs.get("static_kv_dtype", None)) else None,
+        kv_cache_scheme=(
+            _construct_kv_scheme()
+            if (
+                _use_fp8_kv(serialization_dict.get("static_kv_dtype", None))
+                or _use_fp8_attention(serialization_dict.get("static_attention_dtype", None))
+            )
+            else None
+        ),
         quantization_status=QuantizationStatus.COMPRESSED,
         ignore=ignore,
     )
     quantization_config = quantization_config.to_dict()
     quantization_config["provider"] = "auto-round"
+    _configure_gaudi2_fp8_dtype(quantization_config)
     quantization_config["format"] = "float-quantized"
     if group_size > 0:
         quantization_config["config_groups"]["group_0"]["weights"]["group_size"] = group_size
@@ -259,7 +261,8 @@ def save_quantized_as_static_fp(output_dir: str, inplace: bool = True, **kwargs)
     if output_dir is None:
         return model
 
-    if os.path.exists(output_dir):
+    immediate_saving = is_immediate_saving_mode(model, serialization_dict)
+    if os.path.exists(output_dir) and not immediate_saving:
         logger.warning(f"{output_dir} already exists, this may cause model conflict")
 
     if tokenizer is not None:
@@ -272,6 +275,6 @@ def save_quantized_as_static_fp(output_dir: str, inplace: bool = True, **kwargs)
         image_processor.save_pretrained(output_dir)
 
     dtype = None
-    save_model(model, output_dir, safe_serialization=safe_serialization, dtype=dtype)
+    save_model(model, output_dir, safe_serialization=safe_serialization, dtype=dtype, immediate_saving=immediate_saving)
 
     return model

@@ -16,11 +16,8 @@ import copy
 import inspect
 import json
 import os
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import fields
-from typing import Any, Dict
-
-import threadpoolctl as tctl
+from typing import Any, Callable, Dict, Union
 
 # MIT License
 #
@@ -48,8 +45,14 @@ import torch.nn as nn
 import transformers
 from tqdm import tqdm
 
-import auto_round.export.export_to_autogptq.qlinear_triton
-from auto_round.export.utils import filter_quantization_config, get_autogptq_packing_qlinear, save_model
+from auto_round.export.utils import (
+    filter_quantization_config,
+    get_autogptq_packing_qlinear,
+    is_immediate_saving_mode,
+    release_layer_safely,
+    resolve_pipeline_export_layout,
+    save_model,
+)
 from auto_round.schemes import QuantizationScheme
 
 GPTQ_REQUIRED_CONFIG_KEYS = (
@@ -63,10 +66,8 @@ from auto_round.utils import (
     SUPPORTED_LAYER_TYPES,
     check_start_with_block_name,
     check_to_quantized,
-    copy_python_files_from_model_cache,
     get_block_names,
     get_module,
-    json_serialize,
     matches_any_regex,
     set_module,
     to_standard_regex,
@@ -157,13 +158,9 @@ def pack_layer(name, model, backend, device=None):
 
     bias = layer.bias is not None
     ##bias = True  ## if using the above, llama3 lambada RTN will be NAN , TODO why?
-    new_layer = QuantLinear(  ##pylint: disable=E1123
-        bits, group_size, in_features, out_features, bias, weight_dtype=layer.weight.dtype
-    )
+    qlayer = QuantLinear(bits, group_size, in_features, out_features, bias, g_idx=True)  ##pylint: disable=E1123
 
-    new_layer.device = orig_device
-    set_module(model, name, new_layer)
-    qlayer = new_layer
+    qlayer.device = orig_device
     scale = layer.scale
     zero = layer.zp
     # so far can only pack layer on CPU
@@ -171,10 +168,11 @@ def pack_layer(name, model, backend, device=None):
     ##force to float32 to be compatible with torch 2.0
     if sym and isinstance(zero, torch.Tensor):
         layer, scale, zero = layer.to("cpu"), scale.to("cpu"), zero.to("cpu")
-        if isinstance(new_layer, auto_round.export.export_to_autogptq.qlinear_triton.QuantLinear):
-            zero = int(zero.flatten()[0])
+        zero = int(zero.flatten()[0])
     else:
         layer, scale, zero = layer.to("cpu"), scale.to("cpu"), zero
+    if isinstance(zero, torch.Tensor) and zero.dtype == torch.bfloat16:
+        zero = zero.float()
     sig = inspect.signature(qlayer.pack)
     param_count = len(sig.parameters)
     if param_count == 2:
@@ -182,33 +180,44 @@ def pack_layer(name, model, backend, device=None):
     else:
         qlayer.pack(layer, scale, zero, None, device)
     qlayer.to(orig_device)
-    if hasattr(layer, "weight"):
-        layer.weight = None
-    if hasattr(layer, "bias"):
-        layer.bias = None
+    set_module(model, name, qlayer)
+    # Note: release weight and bias explicitly, in case they are referenced elsewhere
+    release_layer_safely(layer)
 
 
-def save_quantized_as_autogptq(output_dir, inplace=True, backend="auto_gptq:exllamav2", **kwargs):
+def save_quantized_as_autogptq(
+    output_dir: str,
+    model: torch.nn.Module = None,
+    tokenizer: Callable = None,
+    layer_config: dict = None,
+    inplace: bool = True,
+    device: Union[str, torch.device] = "cpu",
+    backend: str = "auto_gptq:exllamav2",
+    serialization_dict: dict = None,
+    **kwargs,
+) -> torch.nn.Module:
     """Export the model to autogptq format to easily leverage cuda kernel."""
 
     # --- 1️⃣ Extract inputs & configs ---
-    model = kwargs["model"]
-    quantization_config = kwargs["serialization_dict"]
-    layer_config = kwargs["layer_config"]
-    quant_block_list = kwargs.get("quant_block_list", get_block_names(model))
-    tokenizer = kwargs.get("tokenizer")
+    quantization_config = serialization_dict
+    quant_block_list = serialization_dict.get("quant_block_list") or get_block_names(model)
     processor = kwargs.get("processor")
     image_processor = kwargs.get("image_processor")
-    device = kwargs.get("device")
     safe_serialization = kwargs.get("safe_serialization", True)
 
     # --- Save metadata (tokenizer, processor, etc.) ---
+    immediate_saving = is_immediate_saving_mode(model, serialization_dict)
+    processor_output_dir = output_dir
+    model_output_dir = output_dir
     if output_dir:
-        if os.path.exists(output_dir):
-            logger.warning(f"{output_dir} already exists, may cause overwrite conflicts.")
+        model_output_dir, processor_output_dir, _ = resolve_pipeline_export_layout(model, output_dir)
+
+    if output_dir:
+        if os.path.exists(output_dir) and not immediate_saving:
+            logger.warning(f"{output_dir} already exists, this may cause model conflict")
         for comp in (tokenizer, processor, image_processor):
             if comp is not None and hasattr(comp, "save_pretrained"):
-                comp.save_pretrained(output_dir)
+                comp.save_pretrained(processor_output_dir)
 
     # --- Handle quantization structure ---
     all_blocks = quant_block_list
@@ -236,7 +245,7 @@ def save_quantized_as_autogptq(output_dir, inplace=True, backend="auto_gptq:exll
             continue
         # Handle block layers
         if in_blocks or (block_name_to_quantize and check_start_with_block_name(layer_name, block_name_to_quantize)):
-            neq_keys = check_neq_config(cfg, **{k: quantization_config[k] for k in scheme_keys})
+            neq_keys = check_neq_config(cfg, **{k: quantization_config.get(k) for k in scheme_keys})
             if neq_keys:
                 if matches_any_regex(layer_name, regex_config):
                     continue
@@ -253,47 +262,40 @@ def save_quantized_as_autogptq(output_dir, inplace=True, backend="auto_gptq:exll
 
     # --- Block-wise quantization verification ---
     for n, m in model.named_modules():
-        m.tmp_name = n
+        m.global_name = n
 
     all_to_quantized = True
     modules_in_block_to_quantize = []
     # for backward compatibility
     for block_names in all_blocks:
-        first_block = get_module(model, block_names[0])
-        for n, m in first_block.named_modules():
-            if m.tmp_name not in layer_config:
-                continue
-            if not check_to_quantized(layer_config[m.tmp_name]):
-                all_to_quantized = False
-            else:
-                modules_in_block_to_quantize.append(n)
-    modules_in_block_to_quantize = [modules_in_block_to_quantize]
+        quantized_in_group = set()
+        not_quantized_in_group = set()
+        for block_name in block_names:
+            block = get_module(model, block_name)
+            for n, m in block.named_modules():
+                if m.global_name not in layer_config:
+                    continue
+                if not check_to_quantized(layer_config[m.global_name]):
+                    not_quantized_in_group.add(n)
+                else:
+                    quantized_in_group.add(n)
+        if not_quantized_in_group:
+            all_to_quantized = False
+        modules_in_block_to_quantize.append(sorted(quantized_in_group))
 
     if all_to_quantized:
         modules_in_block_to_quantize = None
 
     for _, m in model.named_modules():
-        delattr(m, "tmp_name")
+        delattr(m, "global_name")
 
     if not inplace:
         model = copy.deepcopy(model.to("cpu"))
 
     names = list(layer_config.keys())
-    max_workers = 1
-    if not torch.cuda.is_available() and not torch.xpu.is_available():
-        max_workers = 2  ## 2 with cuda packing will cause hang occasionally
     if not unsupported_meta_device(model):
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            with tqdm(total=len(names), leave=True) as pbar:
-
-                def wrapper(name):
-                    pbar.set_description(f"packing {name}")
-                    with tctl.threadpool_limits(limits=1):
-                        pack_layer(name, model, backend, device)
-                    pbar.update(1)
-
-                for _ in executor.map(wrapper, names):
-                    pass
+        for name in tqdm(names, desc="packing", leave=True):
+            pack_layer(name, model, backend, device)
     if output_dir is None:
         return model
     quantization_config["lm_head"] = lm_head_quantized
@@ -311,6 +313,11 @@ def save_quantized_as_autogptq(output_dir, inplace=True, backend="auto_gptq:exll
 
     dtype = torch.float16  ##force dtype to fp16
     save_model(
-        model, output_dir, safe_serialization=safe_serialization, dtype=dtype, config_file="quantize_config.json"
+        model,
+        model_output_dir,
+        safe_serialization=safe_serialization,
+        dtype=dtype,
+        config_file="quantize_config.json",
+        immediate_saving=immediate_saving,
     )
     return model

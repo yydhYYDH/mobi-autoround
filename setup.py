@@ -16,7 +16,7 @@ try:
 except Exception as error:
     assert False, "Error: Could not open '%s' due %s\n" % (filepath, error)
 
-# All BUILD_* flags are initially set to `False`` and
+# All BUILD_* flags are initially set to `False` and
 # will be updated to `True` if the corresponding environment check passes.
 PYPI_RELEASE = os.environ.get("PYPI_RELEASE", None)
 BUILD_HPU_ONLY = os.environ.get("BUILD_HPU_ONLY", "0") == "1"
@@ -34,6 +34,17 @@ def is_commit_on_tag():
 
 
 def get_build_version():
+    # When building a wheel from an extracted sdist (e.g. via `uv build` or
+    # `python -m build`), the sdist root contains a PKG-INFO file that already
+    # carries the correct version computed during the sdist step.  Reading from
+    # it avoids the sdist/wheel version mismatch that occurs because git is not
+    # available inside the extracted sdist directory.
+    if os.path.exists("PKG-INFO"):
+        with open("PKG-INFO", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("Version:"):
+                    return line.split(":", 1)[1].strip()
+
     if is_commit_on_tag():
         return __version__
     try:
@@ -107,22 +118,20 @@ PKG_INSTALL_CFG = {
         ],
     ),
     "install_requires": fetch_requirements("requirements.txt"),
-    "extras_require": {
-        "cpu": fetch_requirements("requirements-cpu.txt"),
-    },
+    # auto-round[cpu] is deprecated, will be removed from v1.0.0
+    "extras_require": {"cpu": fetch_requirements("requirements-cpu.txt")},
 }
 
 ###############################################################################
-# Configuration for auto_round_lib
+# Configuration for auto-round-hpu package
 # From pip:
-# pip install auto-round-lib
+# pip install auto-round-hpu
 # From source:
-# python setup.py lib install
+# python setup.py hpu install
 ###############################################################################
 
-
-LIB_REQUIREMENTS_FILE = "requirements-lib.txt"
-LIB_INSTALL_CFG = {
+HPU_REQUIREMENTS_FILE = "requirements-hpu.txt"
+HPU_INSTALL_CFG = {
     "include_packages": find_packages(
         include=[
             "auto_round",
@@ -131,31 +140,22 @@ LIB_INSTALL_CFG = {
             "auto_round_extension.*",
         ],
     ),
-    "install_requires": fetch_requirements(LIB_REQUIREMENTS_FILE),
+    "install_requires": fetch_requirements(HPU_REQUIREMENTS_FILE),
 }
 
+# Support legacy `python setup.py hpu install` invocation for backward compatibility.
+# For python -m build / uv build, use the BUILD_HPU_ONLY=1 environment variable instead.
 if __name__ == "__main__":
-    # There are two ways to install hpu-only package:
-    # 1. python setup.py lib install
-    # 2. Within the gaudi docker where the HPU is available, we install the "auto_round_lib" by default.
-    is_user_requesting_library_build = "lib" in sys.argv
-    if is_user_requesting_library_build:
-        sys.argv.remove("lib")
-    should_build_library = is_user_requesting_library_build or BUILD_HPU_ONLY
-    if should_build_library:
-        package_name = "auto_round_lib"
-
-    # Install hpu dependencies when hpu is build args, and keep "auto_round" package name.
-    # Only available for source code installation, "python setup.py install hpu".
     hpu_build = "hpu" in sys.argv
     if hpu_build:
         sys.argv.remove("hpu")
-        package_name = "auto_round"
 
-    if should_build_library or hpu_build:
-        INSTALL_CFG = LIB_INSTALL_CFG
+    package_name = "auto-round"
+    should_build_hpu = hpu_build or BUILD_HPU_ONLY
+    if should_build_hpu:
+        package_name = "auto-round-hpu"
+        INSTALL_CFG = HPU_INSTALL_CFG
     else:
-        package_name = "auto_round"
         INSTALL_CFG = PKG_INSTALL_CFG
 
     include_packages = INSTALL_CFG.get("include_packages", {})
@@ -184,5 +184,10 @@ if __name__ == "__main__":
             "License :: OSI Approved :: Apache Software License",
         ],
         include_package_data=True,
-        package_data={"": ["mllm/templates/*.json", "*.abi3.so"]},
+        package_data={
+            "": [
+                "mllm/templates/*.json",
+                "algorithms/transforms/rotation/utils/hadamards.safetensors",
+            ]
+        },
     )

@@ -11,15 +11,17 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
 import functools
+import platform
 from dataclasses import dataclass, field
+from importlib import import_module
 from typing import TYPE_CHECKING, Any, Optional
 
+import torch
+from packaging.version import Version
 from transformers.utils.versions import require_version
 
 import auto_round_extension.cuda.gptqmodel_marlin
-from auto_round import schemes as ar_schemes
 from auto_round.experimental import qmodules as ar_qmodules
 from auto_round.logger import logger
 from auto_round.schemes import QuantizationScheme
@@ -30,7 +32,7 @@ BackendInfos = {}
 import cpuinfo
 
 if TYPE_CHECKING:
-    from auto_quantizer import AutoRoundConfig
+    from transformers import AutoRoundConfig
 
 
 def get_cpu_manufacturer():
@@ -47,11 +49,11 @@ class BackendInfo:
 
     Attributes:
         device: A list of strings representing the devices the backend supports
-            (e.g., 'cuda', 'cpu').
+            (e.g., 'cpu', 'xpu', 'cuda').
         sym: A list of booleans indicating whether the backend supports symmetric
             quantization for weights (True if symmetric, False if not).
         packing_format: A list of strings representing the packing formats used by the backend
-            (e.g., 'triton', 'qbits').
+            (e.g., 'ark', 'triton').
         bits: A list of integers specifying the bit-widths supported by the backend
             for weight quantization (e.g., [2, 4, 8]).
         group_size: An optional list of integers specifying the group sizes supported
@@ -79,6 +81,9 @@ class BackendInfo:
             an empty list.
         alias: An optional list of strings representing alternative names for the
             backend. Defaults to None.
+        requirements: An optional list of strings specifying the library dependencies
+            required by the backend (e.g., 'triton>=2.0'). Defaults to None.
+        systems: An optional list of strings specifying the operating systems,(e.g., 'windows', 'linux', 'darwin').
     """
 
     device: list[str]  # TODO change to tuple
@@ -97,6 +102,7 @@ class BackendInfo:
     checkers: list[Any] = field(default_factory=list)
     alias: Optional[list[str]] = None
     requirements: Optional[list[str]] = None
+    systems: Optional[list[str]] = None
 
 
 BACKEND_ACT_ATTRS = [
@@ -110,6 +116,7 @@ BACKEND_ACT_ATTRS = [
 MX_TENSOR_DATA_TYPES = [
     "mx_fp",
     "mx_fp_rceil",
+    "mx_int",
 ]
 
 
@@ -172,6 +179,8 @@ gptqmodel_marlin_feature_checker = functools.partial(
 
 mxfp_nvfp_feature_checker = functools.partial(in_feature_checker_group_size)
 
+ark_feature_checker = functools.partial(in_feature_checker_group_size)
+
 
 def fp8_static_scheme_checker(
     in_feature: int,
@@ -191,12 +200,18 @@ AWQ_FORMAT = ["auto_round:auto_awq"]
 LLM_COMPRESSOR_FORMAT = ["auto_round:llm_compressor"]
 WOQ_DEFAULT_ACT_BITS = [None, 16, 32]
 
+# CPU backends that target Intel/x86 (ark / auto_round_kernel) cannot
+# run on Apple Silicon. Restrict them so the MLX backend wins on Darwin and we
+# don't try to load auto-round-lib on macOS.
+_NON_DARWIN_SYSTEMS = ["linux", "windows"]
+
+# AutoGPTQ is no longer maintained, supports transformers < 5.0.0
 BackendInfos["auto_gptq:exllamav2"] = BackendInfo(
     device=["cuda"],
     sym=[True, False],
     packing_format=GPTQ_FORMAT,
     bits=[4],
-    priority=5,
+    priority=3,
     compute_dtype=["float16"],
     data_type=["int"],
     act_bits=WOQ_DEFAULT_ACT_BITS,
@@ -204,7 +219,7 @@ BackendInfos["auto_gptq:exllamav2"] = BackendInfo(
     group_size=[-1, 32, 64, 128, 256, 512, 1024, 2048],
     checkers=[compatible_exllamav2_feature_checker],
     alias=["gptq", "auto_gptq", "exllamav2", "gptq:exllamav2", "auto_gptq:exllamav2"],
-    requirements=["torch<2.6.0", "auto-gptq>=0.7.1"],
+    requirements=["torch<2.6.0", "auto-gptq>=0.7.1", "transformers<5.0.0"],
 )
 
 BackendInfos["auto_gptq:tritonv2"] = BackendInfo(
@@ -219,7 +234,7 @@ BackendInfos["auto_gptq:tritonv2"] = BackendInfo(
     priority=0,
     checkers=[exllamav2_feature_checker],
     alias=["auto_gptq:tritonv2"],
-    requirements=["auto-gptq>=0.7.1", "triton>=2.0"],
+    requirements=["auto-gptq>=0.7.1", "triton>=2.0", "transformers<5.0.0"],
 )
 
 BackendInfos["auto_gptq:cuda"] = BackendInfo(
@@ -236,6 +251,7 @@ BackendInfos["auto_gptq:cuda"] = BackendInfo(
     alias=["auto_gptq:cuda"],
     requirements=[
         "auto-gptq>=0.7.1",
+        "transformers<5.0.0",
     ],
 )
 
@@ -295,6 +311,26 @@ BackendInfos["auto_round:torch_mxfp4"] = BackendInfo(
     requirements=["auto-round>0.7.0"],
 )
 
+# MXINT4
+BackendInfos["auto_round:torch_mxint4"] = BackendInfo(
+    device=["xpu", "cuda", "cpu"],
+    packing_format=["auto_round"],
+    sym=[True],
+    compute_dtype=["float32", "float16", "bfloat16"],
+    data_type=MX_TENSOR_DATA_TYPES,
+    group_size=[32],
+    bits=[4],
+    act_bits=[4],
+    act_group_size=[32],
+    act_sym=[True],
+    act_data_type=MX_TENSOR_DATA_TYPES,
+    act_dynamic=[True],
+    priority=0,
+    checkers=[mxfp_nvfp_feature_checker],
+    alias=["auto_round", "torch"],
+    requirements=["auto-round>0.12.0"],
+)
+
 # NVFP4
 
 BackendInfos["auto_round:torch_nvfp4"] = BackendInfo(
@@ -318,6 +354,7 @@ BackendInfos["auto_round:torch_nvfp4"] = BackendInfo(
 
 BackendInfos["auto_round:tritonv2"] = BackendInfo(
     device=["cuda", "xpu"],
+    data_type=["int"],
     sym=[True, False],
     packing_format=GPTQ_FORMAT_NO_ZP,
     compute_dtype=["float16", "bfloat16"],
@@ -340,6 +377,7 @@ BackendInfos["auto_round:tritonv2_zp"] = BackendInfo(
     checkers=[feature_multiply_checker_32],
     alias=["tritonv2", "tritonv2_zp", "triton"],
     requirements=["triton>=2.0", "auto-round>=0.5.0"],
+    # systems=["windows", "linux", "darwin"],
 )
 
 BackendInfos["auto_round:torch"] = BackendInfo(
@@ -404,7 +442,7 @@ BackendInfos["gptqmodel:marlin_zp"] = BackendInfo(
 BackendInfos["gptqmodel:exllamav2"] = BackendInfo(
     device=["cuda"],
     sym=[True, False],
-    packing_format=GPTQ_FORMAT_NO_ZP,
+    packing_format=GPTQ_FORMAT + GPTQ_FORMAT_NO_ZP,
     bits=[4],
     group_size=[-1, 32, 64, 128],  ##16 seems has accuracy issue
     compute_dtype=["float16", "bfloat16"],
@@ -416,94 +454,174 @@ BackendInfos["gptqmodel:exllamav2"] = BackendInfo(
     requirements=["gptqmodel>=2.0"],
 )
 
+BackendInfos["gptqmodel:awq_exllamav2"] = BackendInfo(
+    device=["cuda"],
+    sym=[True, False],
+    packing_format=AWQ_FORMAT,
+    bits=[4],
+    group_size=[-1, 32, 64, 128],
+    priority=5,
+    compute_dtype=["float16", "bfloat16"],
+    data_type=["int"],
+    act_bits=WOQ_DEFAULT_ACT_BITS,
+    checkers=[exllamav2_feature_checker],
+    alias=["gptqmodel:awq", "gptqmodel:autoawq", "gptqmodel_awq", "exllamav2"],
+    requirements=["gptqmodel>=5.6.0"],
+)
+
+BackendInfos["gptqmodel:awq_marlin"] = BackendInfo(
+    device=["cuda"],
+    sym=[True],
+    packing_format=AWQ_FORMAT,
+    bits=[4, 8],
+    group_size=[-1, 32, 64, 128],
+    priority=6,
+    compute_dtype=["float16"],
+    data_type=["int"],
+    act_bits=WOQ_DEFAULT_ACT_BITS,
+    checkers=[gptqmodel_marlin_feature_checker],
+    alias=["gptqmodel:autoawq_marlin", "gptqmodel_awq_marlin", "marlin"],
+    requirements=["gptqmodel>=5.6.0"],
+)
+
+BackendInfos["gptqmodel:awq_gemm"] = BackendInfo(
+    device=["cuda"],
+    sym=[True, False],
+    packing_format=AWQ_FORMAT,
+    bits=[4],
+    group_size=[-1, 16, 32, 64, 128],
+    priority=4,
+    compute_dtype=["float16"],
+    data_type=["int"],
+    act_bits=WOQ_DEFAULT_ACT_BITS,
+    checkers=[feature_multiply_checker_16],
+    alias=["gptqmodel:autoawq_gemm", "gptqmodel_awq_gemm"],
+    requirements=["gptqmodel>=5.6.0"],
+)
+
+BackendInfos["gptqmodel:awq_torch"] = BackendInfo(
+    device=["cuda", "cpu"],
+    sym=[True, False],
+    packing_format=AWQ_FORMAT,
+    bits=[4],
+    group_size=[-1, 16, 32, 64, 128],
+    priority=2,
+    compute_dtype=["float16"],
+    data_type=["int"],
+    act_bits=WOQ_DEFAULT_ACT_BITS,
+    checkers=[feature_multiply_checker_16],
+    alias=["gptqmodel:autoawq_torch", "gptqmodel_awq_torch", "torch"],
+    requirements=["gptqmodel>=5.6.0"],
+)
+
+# autoawq backend - deprecated, kept for backward compatibility
 BackendInfos["auto_awq:gemm"] = BackendInfo(
     device=["cuda"],
     sym=[True, False],  # Actually it is GEMM
     packing_format=AWQ_FORMAT,
     bits=[4],
     group_size=None,
-    priority=5,
+    priority=3,
     compute_dtype=["float16"],
     data_type=["int"],
     act_bits=WOQ_DEFAULT_ACT_BITS,
     alias=["auto_awq:gemm", "awq", "awq:gemm", "auto_awq"],
-    requirements=["autoawq", "transformers<4.57.0"],
+    requirements=["autoawq"],
 )
 
-BackendInfos["qbits"] = BackendInfo(
+BackendInfos["auto_round_kernel"] = BackendInfo(
     device=["cpu"],
     sym=[True, False],
     packing_format=GPTQ_FORMAT_NO_ZP,
     bits=[2, 4, 8],
     group_size=None,
-    priority=1,
-    checkers=[],
-    alias=["itrex", "qbits"],
-    compute_dtype=["float16", "bfloat16"],
+    priority=6,
+    checkers=[ark_feature_checker],
+    alias=["ark"],
+    compute_dtype=["float32", "float16", "bfloat16"],
     data_type=["int"],
     act_bits=WOQ_DEFAULT_ACT_BITS,
-    requirements=["torch<2.7.0", "intel-extension-for-transformers"],
+    requirements=["torch>=2.8.0", "auto-round-lib"],
+    systems=_NON_DARWIN_SYSTEMS,  # auto-round-lib targets x86; not for Apple Silicon
 )
 
-BackendInfos["qbits_zp"] = BackendInfo(
+BackendInfos["auto_round_kernel_xpu"] = BackendInfo(
+    device=["xpu"],
+    sym=[True],
+    packing_format=GPTQ_FORMAT_NO_ZP,
+    bits=[4, 8],
+    group_size=None,
+    priority=6,
+    checkers=[ark_feature_checker],
+    alias=["ark"],
+    compute_dtype=["float32", "float16", "bfloat16"],
+    data_type=["int"],
+    act_bits=WOQ_DEFAULT_ACT_BITS,
+    requirements=["torch>=2.8.0", "auto-round-lib"],
+)
+
+BackendInfos["auto_round_kernel_zp"] = BackendInfo(
     device=["cpu"],
     sym=[True, False],
     packing_format=GPTQ_FORMAT,
     bits=[2, 4, 8],
     group_size=None,
-    compute_dtype=["float16", "bfloat16"],
+    priority=6,
+    checkers=[ark_feature_checker],
+    alias=["ark"],
+    compute_dtype=["float32", "float16", "bfloat16"],
     data_type=["int"],
     act_bits=WOQ_DEFAULT_ACT_BITS,
-    priority=1,
-    checkers=[],
-    alias=["itrex", "qbits"],
-    requirements=["torch<2.7.0", "intel-extension-for-transformers"],
+    requirements=["torch>=2.8.0", "auto-round-lib"],
+    systems=_NON_DARWIN_SYSTEMS,
 )
 
+BackendInfos["auto_round_kernel_zp_xpu"] = BackendInfo(
+    device=["xpu"],
+    sym=[True],
+    packing_format=GPTQ_FORMAT,
+    bits=[4, 8],
+    group_size=None,
+    priority=6,
+    checkers=[ark_feature_checker],
+    alias=["ark"],
+    compute_dtype=["float32", "float16", "bfloat16"],
+    data_type=["int"],
+    act_bits=WOQ_DEFAULT_ACT_BITS,
+    requirements=["torch>=2.8.0", "auto-round-lib"],
+)
 
-BackendInfos["qbits_awq"] = BackendInfo(
+BackendInfos["auto_round_kernel_awq"] = BackendInfo(
     device=["cpu"],
     sym=[True, False],
     packing_format=AWQ_FORMAT,
-    bits=[2, 4, 8],
-    group_size=None,
-    compute_dtype=["float16", "bfloat16"],
-    data_type=["int"],
-    act_bits=WOQ_DEFAULT_ACT_BITS,
-    priority=1,
-    checkers=[],
-    alias=["itrex", "qbits"],
-    requirements=["torch<2.7.0", "intel-extension-for-transformers"],
-)
-BackendInfos["ipex_gptq"] = BackendInfo(
-    device=["cpu", "xpu"],
-    sym=[True, False],
-    packing_format=GPTQ_FORMAT,
     bits=[4],
     group_size=None,
-    priority=5,
-    checkers=[],
-    compute_dtype=["float16", "bfloat16"],
+    priority=6,
+    checkers=[ark_feature_checker],
+    alias=["ark"],
+    compute_dtype=["float32", "float16", "bfloat16"],
     data_type=["int"],
     act_bits=WOQ_DEFAULT_ACT_BITS,
-    alias=["ipex"],
-    requirements=["intel-extension-for-pytorch>=2.5"],
+    requirements=["torch>=2.8.0", "auto-round-lib"],
+    systems=_NON_DARWIN_SYSTEMS,
 )
 
-BackendInfos["ipex_awq"] = BackendInfo(
-    device=["cpu", "xpu"],
-    sym=[True, False],
+BackendInfos["auto_round_kernel_awq_xpu"] = BackendInfo(
+    device=["xpu"],
+    sym=[True],
     packing_format=AWQ_FORMAT,
     bits=[4],
     group_size=None,
-    priority=5,
-    checkers=[],
-    compute_dtype=["float16", "bfloat16"],
+    priority=6,
+    checkers=[ark_feature_checker],
+    alias=["ark"],
+    compute_dtype=["float32", "float16", "bfloat16"],
     data_type=["int"],
     act_bits=WOQ_DEFAULT_ACT_BITS,
-    alias=["ipex"],
-    requirements=["intel-extension-for-pytorch>=2.5"],
+    requirements=["torch>=2.8.0", "auto-round-lib"],
 )
+
 BackendInfos["hpu"] = BackendInfo(
     device=["hpu"],
     sym=[True, False],
@@ -526,6 +644,22 @@ BackendInfos["hpu_zp"] = BackendInfo(
     act_bits=WOQ_DEFAULT_ACT_BITS,
     alias=["hpu"],
     priority=0,
+)
+
+# MLX Backend for Apple Silicon (M1, M2, M3, etc.)
+BackendInfos["mlx"] = BackendInfo(
+    device=["cpu", "mps"],  # MLX runs on Apple Silicon (CPU or MPS)
+    sym=[True, False],
+    packing_format=["mlx"] + GPTQ_FORMAT + GPTQ_FORMAT_NO_ZP,
+    bits=[2, 3, 4, 5, 6, 8],
+    compute_dtype=["float32", "float16", "bfloat16"],
+    data_type=["int"],
+    act_bits=WOQ_DEFAULT_ACT_BITS,
+    group_size=[-1, 32, 64, 128, 256, 512],
+    priority=5,  # High priority for Apple Silicon users
+    alias=["mlx"],
+    requirements=["mlx>=0.16.0"],
+    systems=["darwin"],  # Only on macOS
 )
 
 
@@ -569,6 +703,11 @@ def check_compatible(
         pass
     else:
         return False
+    if backend.systems is not None:
+        current_system = platform.system()
+        systems = [s.lower() for s in backend.systems]
+        if current_system.lower() not in systems:
+            return False
     # Check scheme
     for key, value in config.items():
         backend_value = getattr(backend, key, None)
@@ -597,16 +736,16 @@ def check_compatible(
     return True
 
 
-def dynamic_import_inference_linear(backend, config):
+def dynamic_import_inference_linear(backend, config, packing_format=None):
     """Dynamically imports and returns the appropriate QuantLinear class based on the given backend.
 
     This function dynamically loads the correct `QuantLinear` class based on the backend and quantization
-    configuration (e.g., qbits, marlin, hpu, gptq, awq, auto_round). It imports specific modules or raises
+    configuration (e.g., ark, marlin, hpu, gptq, awq, mlx). It imports specific modules or raises
     errors if the required packages are not installed or the environment is not set up.
 
     Args:
         backend (str):
-            The backend to be used for quantization (e.g., 'qbits', 'marlin', 'hpu', 'gptq', 'awq', 'auto_round').
+            The backend to be used for quantization (e.g., 'ark', 'marlin', 'hpu', 'gptq', 'awq', 'mlx').
         config (QuantizationScheme):
             The quantization configuration containing parameters like bits, group_size, and sym.
 
@@ -616,48 +755,46 @@ def dynamic_import_inference_linear(backend, config):
 
     Raises:
         ImportError:
-            If required modules are missing for a backend (e.g., Intel Extension, GPTQ, auto_awq).
+            If required modules are missing for a backend (e.g., ark, GPTQ, auto_awq).
     """
     bits, group_size, sym = config["bits"], config["group_size"], config["sym"]
+
+    # MLX backend
+    if "mlx" in backend:
+        # If loading a GPTQ-format checkpoint, use GPTQ QuantLinear for buffer name compatibility.
+        # The layers will be converted to MLX in post_init.
+        if packing_format and "mlx" not in packing_format:
+            from auto_round_extension.torch.qlinear_torch import QuantLinear
+
+            return QuantLinear
+        from auto_round_extension.mlx.qlinear_mlx import QuantLinearMLX
+
+        return QuantLinearMLX
 
     if "torch_fp8_static" in backend:
         return ar_qmodules.WeightFP8ActFP8StaticQuantLinear
     if "torch_mxfp8" in backend:
         return ar_qmodules.MXFP8QuantLinear
+    if "torch_mxint4" in backend:
+        return ar_qmodules.MXINT4QuantLinear
     if "torch_mxfp4" in backend:
         return ar_qmodules.MXFP4QuantLinear
     if "torch_nvfp4" in backend:
         return ar_qmodules.NVFP4QuantLinear
 
-    if "qbits" in backend:
+    if "auto_round_kernel" in backend or "ark" in backend:
         try:
-            from intel_extension_for_transformers import qbits  # pylint: disable=E0401
+            import auto_round_kernel as ark  # pylint: disable=E0611, E0401
         except Exception as e:
-            raise ImportError(
-                "Please install Intel Extension for Transformers via 'pip install "
-                "intel-extension-for-transformers' to inference on X86 CPU"
-            )
+            raise ImportError("Please install auto-round-lib for CPU/XPU, e.g., using: pip install auto-round-lib")
+        import auto_round_kernel.qlinear as qlinear  # pylint: disable=E0611, E0401
+
         if "zp" in backend:
-            import auto_round_extension.qbits.qlinear_qbits_gptq as qlinear_qbits_gptq
-
-            return qlinear_qbits_gptq.QuantLinear
+            return qlinear.QuantLinearGPTQ
         elif "awq" in backend:
-            import auto_round_extension.qbits.qbits_awq as qlinear_qbits_awq
-
-            return qlinear_qbits_awq.QuantLinear
+            return qlinear.QuantLinearAWQ
         else:  # auto_round must be at the end
-            import auto_round_extension.qbits.qlinear_qbits as qlinear_qbits_autoround
-
-            return qlinear_qbits_autoround.QuantLinear
-    if "ipex_gptq" in backend:
-        from auto_round_extension.ipex.qlinear_ipex_gptq import QuantLinear
-
-        return QuantLinear
-
-    if "ipex_awq" in backend:
-        from auto_round_extension.ipex.qlinear_ipex_awq import QuantLinear
-
-        return QuantLinear
+            return qlinear.QuantLinear
 
     if "hpu" in backend:
         try:
@@ -673,19 +810,18 @@ def dynamic_import_inference_linear(backend, config):
             from auto_round_extension.hpu.qlinear_hpu import QuantLinear
 
             return QuantLinear
+
+    # Handle gptqmodel GPTQ/AWQ backends
     if "gptqmodel" in backend:
-        return get_gptqmodel_infer_linear(backend, bits, group_size, sym)
+        return get_gptqmodel_infer_linear(backend, is_awq="awq" in backend)
 
     if "gptq" in backend and "gptqmodel" not in backend:
         return get_autogptq_infer_linear(backend, bits, group_size, sym)
 
     if "awq" in backend:
-        try:
-            from awq.modules.linear import WQLinear_GEMM  # pylint: disable=E0401
-        except ImportError:
-            raise ImportError(
-                "autoawq is required. Please install it by 'pip install autoawq' to support auto_awq format."
-            )
+        # Fallback to autoawq for backward compatibility
+        from awq.modules.linear import WQLinear_GEMM  # pylint: disable=E0401
+
         return WQLinear_GEMM
 
     if backend == "auto_round:tritonv2":
@@ -711,27 +847,61 @@ def dynamic_import_inference_linear(backend, config):
     raise ValueError(f"unsupported backend {backend}, please set it to `auto` and retry")
 
 
-def get_gptqmodel_infer_linear(backend, bits=4, group_size=128, sym=False):
-    import torch
-
+def safe_import_gptqmodel():
+    """Safely import gptqmodel on CPU to avoid meta device issues."""
     dtype = torch.get_default_dtype()
     if dtype != torch.float32:
         torch.set_default_dtype(torch.float32)
-    import gptqmodel  # pylint: disable=E0401
+    try:
+        # When loaded via the "meta" device, `gptqmodel==6.0.3` raises an error (since the internal
+        # loading process within the `transformers` library defaults to the "meta" device mode).
+        # Therefore, it is necessary to first switch to the CPU to bypass this error, and then
+        # switch back to the original data type once the loading process is complete.
+        with torch.device("cpu"):
+            import gptqmodel  # pylint: disable=E0401
 
-    torch.set_default_dtype(dtype)
+            return gptqmodel
+    finally:
+        torch.set_default_dtype(dtype)
 
-    if "marlin" in backend:
-        return auto_round_extension.cuda.gptqmodel_marlin.get_marlin_layer()
-        # return gptqmodel.nn_modules.qlinear.marlin.MarlinQuantLinear
-    elif "exllamav2" in backend:
-        return gptqmodel.nn_modules.qlinear.exllamav2.ExllamaV2QuantLinear
-    elif "tritonv2" in backend:
-        return gptqmodel.nn_modules.qlinear.tritonv2.TritonV2QuantLinear
-    elif "torch" in backend:
-        return gptqmodel.nn_modules.qlinear.torch.TorchQuantLinear
+
+def get_gptqmodel_infer_linear(backend, is_awq=False):
+    gptqmodel = safe_import_gptqmodel()
+    new_version = Version(gptqmodel.__version__) >= Version("7.0.0")
+    if is_awq:
+        backend_specs = (
+            ("marlin", "gptqmodel.nn_modules.qlinear.marlin_awq", "AwqMarlinLinear", "AwqMarlinQuantLinear"),
+            (
+                "exllamav2",
+                "gptqmodel.nn_modules.qlinear.exllamav2_awq",
+                "AwqExllamaV2Linear",
+                "AwqExllamaV2QuantLinear",
+            ),
+            ("gemm", "gptqmodel.nn_modules.qlinear.gemm_awq", "AwqGEMMLinear", "AwqGEMMQuantLinear"),
+            ("torch", "gptqmodel.nn_modules.qlinear.torch_awq", "AwqTorchLinear", "AwqTorchQuantLinear"),
+        )
     else:
-        raise ValueError(f"Unsupported {backend}")
+        backend_specs = (
+            ("marlin", auto_round_extension.cuda.gptqmodel_marlin.get_marlin_layer),
+            ("exllamav2", "gptqmodel.nn_modules.qlinear.exllamav2", "ExllamaV2Linear", "ExllamaV2QuantLinear"),
+            ("tritonv2", "gptqmodel.nn_modules.qlinear.tritonv2", "TritonV2Linear", "TritonV2QuantLinear"),
+            ("torch", "gptqmodel.nn_modules.qlinear.torch", "TorchLinear", "TorchQuantLinear"),
+        )
+
+    for spec in backend_specs:
+        if spec[0] not in backend:
+            continue
+        if is_awq:
+            _, module_path, new_name, legacy_name = spec
+            module = import_module(module_path)
+            return getattr(module, new_name) if new_version else getattr(module, legacy_name)
+        if spec[0] == "marlin":
+            return spec[1]()
+        _, module_path, new_name, legacy_name = spec
+        module = import_module(module_path)
+        return getattr(module, new_name) if new_version else getattr(module, legacy_name)
+
+    raise ValueError(f"Unsupported {backend}")
 
 
 def get_autogptq_infer_linear(backend, bits=4, group_size=128, sym=False):
@@ -947,9 +1117,16 @@ def get_layer_backend(
 def get_highest_priority_backend(
     quantization_config: "AutoRoundConfig", device: str, packing_format: str
 ) -> str | None:
+    current_system = platform.system().lower()
     supported_backends = []
     for key in BackendInfos.keys():
         backend = BackendInfos[key]
+        # Filter by operating system (e.g. MLX is Darwin-only; ark CPU
+        # backends are non-Darwin only).
+        if backend.systems is not None:
+            if current_system not in [s.lower() for s in backend.systems]:
+                continue
+
         # Check if device is supported by the backend
         if device not in backend.device:
             continue
@@ -1003,10 +1180,6 @@ def process_requirement(requirements: list, target_device="cuda", logger_level="
 
         if gptq_req:
             commands.append(f"pip install -v {gptq_req} --no-build-isolation")
-            try:
-                require_version("numpy<2.0")
-            except:
-                commands.append("pip install 'numpy<2.0'")
 
         if other_reqs:
             other_str = " ".join(other_reqs)
@@ -1031,13 +1204,6 @@ def process_requirement(requirements: list, target_device="cuda", logger_level="
 
     # Instructional messages
     install_instructions = []
-
-    for cmd in pip_cmds:
-        if "intel-extension-for-pytorch" in cmd and target_device == "xpu":
-            install_instructions.append(
-                "Please refer to https://pytorch-extension.intel.com/installation?platform=gpu "
-                "to install intel-extension-for-pytorch. Ensure that the version matches your installed PyTorch."
-            )
 
     prefix_msg = (
         "Better backend is found, please install all the following requirements to enable it."

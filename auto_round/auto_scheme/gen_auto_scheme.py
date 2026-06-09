@@ -40,6 +40,7 @@ class AutoScheme:
     enable_torch_compile: Optional[bool] = None
     disable_opt_rtn: bool = True
     low_gpu_mem_usage: bool = True
+    low_cpu_mem_usage: bool = True
 
     def __post_init__(self):
         if isinstance(self.options, str):
@@ -60,10 +61,12 @@ class GenScheme:
         device_map: Union[str, torch.device, int, dict, None] = None,
         tokenizer=None,
         enable_torch_compile=False,
+        processor=None,
     ):
         self.auto_scheme = auto_scheme
         self.model = model
         self.tokenizer = tokenizer
+        self.processor = processor
         self.quant_layer_names = quant_layer_names
         self.fixed_layer_scheme = fixed_layer_scheme
         self.dataset = dataset
@@ -74,6 +77,7 @@ class GenScheme:
             else self.auto_scheme.enable_torch_compile
         )
         self.disable_opt_rtn = self.auto_scheme.disable_opt_rtn
+        self.min_avg_bit, self.max_avg_bit, self.min_avg_bit_scheme = self.compute_avg_bit_range()
         self._check_configs()
 
     def _check_configs(self) -> None:
@@ -84,9 +88,9 @@ class GenScheme:
         if not isinstance(self.dataset, str):
             raise TypeError("`dataset` must be a string, got {type(self.dataset).__name__}.")
 
-        min_avg_bit, max_avg_bit = self.compute_avg_bit_range()
         target = self.auto_scheme.avg_bits
-
+        min_avg_bit = self.min_avg_bit
+        max_avg_bit = self.max_avg_bit
         logger.info("Average bits range: [%.3f, %.3f], target = %.3f", min_avg_bit, max_avg_bit, target)
         if abs(target - min_avg_bit) < 1e-3 or abs(target - max_avg_bit) < 1e-3:
             if abs(target - min_avg_bit) < 1e-3:
@@ -96,8 +100,16 @@ class GenScheme:
             self.auto_scheme.avg_bits = target
 
         if not (min_avg_bit <= target <= max_avg_bit):
+            details = ", ".join(f"{opt}={bits:.3f}" for opt, bits in getattr(self, "_option_avg_bits", []))
+            hint = (
+                "Provide at least one option whose avg_bits is <= target and one whose avg_bits is >= target. "
+                "Note that layers fixed to high-precision (e.g. lm_head/embed kept at bf16) inflate the lower bound; "
+                "use `quant_lm_head=True`/adjust `layer_config`/`ignore_layers` if needed."
+            )
             raise ValueError(
-                f"Target avg_bits={target:.3f} is outside the valid range " f"[{min_avg_bit:.3f}, {max_avg_bit:.3f}]."
+                f"Target avg_bits={target:.3f} is outside the achievable range "
+                f"[{min_avg_bit:.3f}, {max_avg_bit:.3f}] for options={list(self.auto_scheme.options)} "
+                f"(per-option avg_bits: {details}). {hint}"
             )
 
     def get_layer_config(self) -> dict[str, dict]:
@@ -119,6 +131,8 @@ class GenScheme:
             enable_torch_compile=self.enable_torch_compile,
             disable_opt_rtn=self.disable_opt_rtn,
             low_gpu_mem_usage=self.auto_scheme.low_gpu_mem_usage,
+            min_avg_bit_scheme=self.min_avg_bit_scheme,
+            processor=self.processor,
         )
         layer_config = self.fallback_gguf_layer_config(layer_config)
         return layer_config
@@ -168,7 +182,7 @@ class GenScheme:
 
         return layer_config
 
-    def compute_avg_bit_range(self) -> tuple[float, float]:
+    def compute_avg_bit_range(self) -> tuple[float, float, str | QuantizationScheme]:
         """Compute the min and max average bitwidths among candidate quantization options."""
         avg_bits = [
             compute_avg_bits_for_scheme(
@@ -180,5 +194,10 @@ class GenScheme:
             )[0]
             for option in self.auto_scheme.options
         ]
-        self.min_avg_bit, self.max_avg_bit = min(avg_bits), max(avg_bits)
-        return self.min_avg_bit, self.max_avg_bit
+        # Cache per-option avg bits so log/error messages can reference them.
+        self._option_avg_bits = list(zip(list(self.auto_scheme.options), avg_bits))
+        for opt, bits in self._option_avg_bits:
+            logger.info("AutoScheme option %s -> avg_bits=%.4f", opt, bits)
+        min_avg_bit, max_avg_bit = min(avg_bits), max(avg_bits)
+        min_avg_bit_scheme = self.auto_scheme.options[avg_bits.index(min_avg_bit)]
+        return min_avg_bit, max_avg_bit, min_avg_bit_scheme
